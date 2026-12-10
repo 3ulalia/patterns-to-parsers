@@ -11,8 +11,11 @@ and CLI surface them, and csynth on the example meets II=1 and the clock target 
 Phase 4a: designs with token comparators (const and port) export a TOKENS table, hls_ref agrees with
 golden under the chosen port values, ptp_tokens.h / tb_ports.h are generated, and the generated
 token_bits() agrees with golden when compiled with g++ against a functional ap_uint stub.
+Phase 4b: form B (field extraction) exports extraction tables that reproduce the signatures,
+hls_ref returns golden's field tuple, and the form-B designs generate and csim like form A.
 """
 
+import glob
 import itertools
 import os
 import shutil
@@ -39,8 +42,20 @@ SUPPORTED = ALL + [
 ]
 SUPPORTED_IDS = IDS + [name for name, _hex, _json in REAL]
 
-# form B is Phase 4b
-UNSUPPORTED = [os.path.join(DATA, "tok_formb.json")]
+FORMB_DATA = os.path.join(DATA, "formb")
+FORMB_NAMES = ["tok_formb"] + sorted(
+    os.path.basename(path)[: -len(".json")]
+    for path in glob.glob(os.path.join(FORMB_DATA, "*.json"))
+)
+
+
+def _formb_case(name):
+    directory = DATA if name == "tok_formb" else FORMB_DATA
+    base = os.path.join(directory, name)
+    return (base + ".hex", base + ".json", None, None)
+
+
+FORMB_CASES = [_formb_case(name) for name in FORMB_NAMES]
 
 TOKEN_NAMES = ["tok_const", "tok_port"]
 TOKEN_CASES = [
@@ -50,6 +65,9 @@ TOKEN_CASES = [
 # hls_ref needs the port values for these, so plain test_parity leaves them out
 WITH_TOKENS = SUPPORTED + TOKEN_CASES
 WITH_TOKENS_IDS = SUPPORTED_IDS + TOKEN_NAMES
+# every design the HLS backend supports, for project generation and csim
+ALL_HLS = WITH_TOKENS + FORMB_CASES
+ALL_HLS_IDS = WITH_TOKENS_IDS + FORMB_NAMES
 
 
 def _load(hex_path, json_path, data_width, char_per_col):
@@ -84,16 +102,8 @@ def test_parity(hex_path, json_path, data_width, char_per_col):
     _assert_parity(rows, cfg, d, packets)
 
 
-def _unsupported_hex(json_path):
-    base = json_path[: -len(".json")]
-    return next(h for h in (base + ".hex", base + "_ids.hex") if os.path.exists(h))
-
-
-@pytest.mark.parametrize("json_path", UNSUPPORTED, ids=os.path.basename)
-def test_unsupported_raises(json_path):
-    _rows, _cfg, d = _load(_unsupported_hex(json_path), json_path, None, None)
-    with pytest.raises(NotImplementedError):
-        emit_hls.hls_tables(d)
+def _not_implemented(_design):
+    raise NotImplementedError("stand-in for a design the backend cannot handle")
 
 
 # ----- edge cases (these also exercise zero-size padding)
@@ -201,7 +211,7 @@ HEADER_CASES = [
     ("only_id_zero", lambda: _inline("12xxxxxx 2'd0\n", 32, 32)),
 ] + [
     (name, lambda case=case: _load(*case))
-    for name, case in zip(TOKEN_NAMES, TOKEN_CASES)
+    for name, case in zip(TOKEN_NAMES + FORMB_NAMES, TOKEN_CASES + FORMB_CASES)
 ]
 
 
@@ -449,6 +459,173 @@ def test_generate_hls_token_headers(tmp_path, name):
         assert port_name in tb_ports, port_name
 
 
+# ----- Phase 4b: form B, field extraction (no Vitis needed)
+
+
+def _formb_design(name):
+    return _load(*_formb_case(name))
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+@pytest.mark.parametrize("name", FORMB_NAMES)
+def test_formb_parity(name, seed):
+    rows, cfg, d = _formb_design(name)
+    tables = emit_hls.hls_tables(d)
+    ports = vectors.choose_ports(d, seed)
+    packets, _dropped = vectors.make_packets(d, 300, seed, ports)
+    assert packets
+    expected = [golden.evaluate(rows, cfg, packet, ports) for packet in packets]
+    # guards the comparison: some packets must extract non-zero fields
+    assert any(any(fields) for fields in expected)
+    for packet, fields in zip(packets, expected):
+        assert hls_ref.evaluate(tables, packet, ports) == fields, packet
+
+
+def test_formb_parity_follows_window():
+    # changing only extracted bits changes the result: hls_ref really reads the window
+    rows, cfg, d = _formb_design("formb_cross")
+    tables = emit_hls.hls_tables(d)
+    packet = [0x12345678, 0x9ABCDEF0]
+    fields = hls_ref.evaluate(tables, packet)
+    assert fields == golden.evaluate(rows, cfg, packet)
+    changed = [0x12345678 ^ 0xFF, 0x9ABCDEF0 ^ 0xFF000000]
+    assert hls_ref.evaluate(tables, changed) == golden.evaluate(rows, cfg, changed)
+    assert hls_ref.evaluate(tables, changed) != fields
+
+
+@pytest.mark.parametrize("name", FORMB_NAMES)
+def test_formb_tables(name):
+    _rows, cfg, d = _formb_design(name)
+    tables = emit_hls.hls_tables(d)
+    order = golden.field_order(d.rows)
+
+    assert tables["N_FIELDS"] == len(order)
+    assert tables["FIELD_WIDTHS"] == [cfg.field_widths[field] for field in order]
+    assert tables["RESULT_WIDTH"] == emit_hls.out_width(d)
+    # packed like emit.pack_expected: first field at the LSB
+    offsets = list(itertools.accumulate([0] + tables["FIELD_WIDTHS"][:-1]))
+    assert tables["FIELD_OFFSETS"] == offsets
+
+    extract_offsets = tables["GROUP_EXTRACT_OFFSETS"]
+    assert len(extract_offsets) == tables["N_OUTPUTS"] + 1
+    assert extract_offsets[0] == 0
+    assert all(a <= b for a, b in itertools.pairwise(extract_offsets))
+    n_extracts = extract_offsets[-1]
+    for array in ("EXTRACT_FIELD", "EXTRACT_MSB", "EXTRACT_LSB"):
+        assert len(tables[array]) == n_extracts, array
+
+    # the extraction list reproduces every group's signature
+    for group, signature in enumerate(d.groups):
+        extracts = range(extract_offsets[group], extract_offsets[group + 1])
+        rebuilt = {
+            (
+                order[tables["EXTRACT_FIELD"][extract]],
+                tables["EXTRACT_MSB"][extract],
+                tables["EXTRACT_LSB"][extract],
+            )
+            for extract in extracts
+        }
+        assert rebuilt == set(signature), group
+
+    for extract in range(n_extracts):
+        field = tables["EXTRACT_FIELD"][extract]
+        msb, lsb = tables["EXTRACT_MSB"][extract], tables["EXTRACT_LSB"][extract]
+        assert cfg.max_width > msb >= lsb >= 0
+        assert msb - lsb + 1 <= tables["FIELD_WIDTHS"][field]
+
+    # flits holding any extracted bit, as emit.emit_parser_top's `need`
+    data_width, max_width = cfg.data_width, cfg.max_width
+    needed = set()
+    for signature in d.groups:
+        for _field, msb, lsb in signature:
+            needed.update(
+                range(
+                    (max_width - 1 - msb) // data_width,
+                    (max_width - 1 - lsb) // data_width + 1,
+                )
+            )
+    assert tables["FLIT_NEEDED"] == [
+        flit in needed for flit in range(tables["N_FLITS"])
+    ]
+
+
+def test_formb_fixtures_cover_edge_cases():
+    # each fixture exists for one property; keep them honest if they are edited
+    _rows, cfg, d = _formb_design("formb_widths")
+    narrow = [
+        (field, msb, lsb)
+        for signature in d.groups
+        for field, msb, lsb in signature
+        if msb - lsb + 1 < cfg.field_widths[field]
+    ]
+    assert narrow, "formb_widths: no zero-extended field"
+
+    _rows, cfg, d = _formb_design("formb_cross")
+    assert any(
+        (cfg.max_width - 1 - msb) // cfg.data_width
+        != (cfg.max_width - 1 - lsb) // cfg.data_width
+        for signature in d.groups
+        for _field, msb, lsb in signature
+    ), "formb_cross: no field crosses a flit boundary"
+    assert sum(len(masks) for masks in d.masks) > 0, "formb_cross: no priority mask"
+
+    _rows, cfg, _d = _formb_design("formb_ragged")
+    assert cfg.max_width % cfg.data_width != 0
+
+    _rows, _cfg, d = _formb_design("formb_wide")
+    assert emit_hls.out_width(d) > 64
+
+    _rows, _cfg, d = _formb_design("formb_ports")
+    assert emit_hls._used_ports(d)
+
+
+def test_form_a_result_width():
+    tables = emit_hls.hls_tables(_token_design("tok_const")[2])
+    assert tables["RESULT_WIDTH"] == tables["ID_WIDTH"]
+
+
+@pytest.mark.parametrize(
+    "name,form_b", [("full_parser", 0), ("tok_const", 0), ("tok_formb", 1)]
+)
+def test_form_define(tmp_path, name, form_b):
+    make_design = dict(HEADER_CASES)[name]
+    header = tmp_path / "ptp_design.h"
+    emit_hls.emit_hls_header(make_design()[2], str(header))
+    assert f"#define PTP_FORM_B {form_b}" in header.read_text()
+
+
+@pytest.mark.parametrize("name", FORMB_NAMES)
+def test_formb_header_declares_tables(tmp_path, name):
+    header = tmp_path / "ptp_design.h"
+    emit_hls.emit_hls_header(_formb_design(name)[2], str(header))
+    text = header.read_text()
+    for symbol in (
+        "RESULT_WIDTH",
+        "N_FIELDS",
+        "FIELD_WIDTHS",
+        "FIELD_OFFSETS",
+        "GROUP_EXTRACT_OFFSETS",
+        "EXTRACT_FIELD",
+        "EXTRACT_MSB",
+        "EXTRACT_LSB",
+        "FLIT_NEEDED",
+    ):
+        assert symbol in text, symbol
+
+
+def test_formb_vectors_match_result_width(tmp_path):
+    # tb.cpp reads vec_exp.hex as ap_uint<RESULT_WIDTH>; wide results must not be truncated
+    hex_path, json_path, _data_width, _char_per_col = _formb_case("formb_wide")
+    d, _stats, _n_flits = run.generate(
+        hex_path, json_path, str(tmp_path), packets=50, backend="hls"
+    )
+    width = emit_hls.hls_tables(d)["RESULT_WIDTH"]
+    lines = (tmp_path / "vec_exp.hex").read_text().split()
+    assert lines
+    assert all(len(line) == (width + 3) // 4 for line in lines)
+    assert max(int(line, 16) for line in lines).bit_length() > 64
+
+
 # ----- Phase 2: project generation (no Vitis needed)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -483,7 +660,7 @@ def _braces_balanced(text):
 
 
 @pytest.mark.parametrize(
-    "hex_path,json_path,data_width,char_per_col", WITH_TOKENS, ids=WITH_TOKENS_IDS
+    "hex_path,json_path,data_width,char_per_col", ALL_HLS, ids=ALL_HLS_IDS
 )
 def test_generate_hls(tmp_path, hex_path, json_path, data_width, char_per_col):
     _d, stats, _n_flits = run.generate(
@@ -502,12 +679,11 @@ def test_generate_hls(tmp_path, hex_path, json_path, data_width, char_per_col):
     assert not (tmp_path / "parser.sv").exists()
 
 
-@pytest.mark.parametrize("json_path", UNSUPPORTED, ids=os.path.basename)
-def test_generate_hls_unsupported_writes_nothing(tmp_path, json_path):
+def test_generate_hls_unsupported_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(emit_hls, "hls_tables", _not_implemented)
+    hex_path, json_path, data_width, _char_per_col = ALL[0]
     with pytest.raises(NotImplementedError):
-        run.generate(
-            _unsupported_hex(json_path), json_path, str(tmp_path), backend="hls"
-        )
+        run.generate(hex_path, json_path, str(tmp_path), data_width, backend="hls")
     assert list(tmp_path.iterdir()) == []
 
 
@@ -611,19 +787,9 @@ def test_cli_hls(tmp_path, capsys):
     assert "create_clock -period 4.0 " in script
 
 
-def test_cli_hls_unsupported(tmp_path, capsys):
-    json_path = UNSUPPORTED[0]
-    code = run.main(
-        [
-            _unsupported_hex(json_path),
-            json_path,
-            "-o",
-            str(tmp_path),
-            "--backend",
-            "hls",
-        ]
-    )
-    assert code == 38
+def test_cli_hls_unsupported(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(emit_hls, "hls_tables", _not_implemented)
+    assert _cli(tmp_path) == 38
     assert "HLS ERROR" in capsys.readouterr().out
 
 
@@ -651,8 +817,8 @@ def test_cli_hls_sim_fail(tmp_path, monkeypatch, capsys):
 # ----- Phase 2: C simulation (needs vitis-run; select with `-m hls`)
 
 HAVE_VITIS = bool(shutil.which(hls_run.VITIS_RUN))
-CSIM_CASES = WITH_TOKENS + [(EXAMPLE_HEX, EXAMPLE_JSON, None, None)]
-CSIM_IDS = WITH_TOKENS_IDS + ["example_02"]
+CSIM_CASES = ALL_HLS + [(EXAMPLE_HEX, EXAMPLE_JSON, None, None)]
+CSIM_IDS = ALL_HLS_IDS + ["example_02"]
 
 
 def _csim(outdir, hex_path, json_path, data_width, char_per_col, or_encode=False):
