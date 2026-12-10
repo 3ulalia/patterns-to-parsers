@@ -4,6 +4,7 @@ AI-generated (Claude, Anthropic); review before relying on it.
 Table-level reference evaluator for the HLS backend: evaluates a packet using only the tables
 returned by emit_hls.hls_tables(), with kernel K1 semantics (lookup = row compares, priority =
 explicit masks). Tests compare it against golden.evaluate, so table bugs are caught without Vitis.
+Form B (tables with GROUP_EXTRACT_OFFSETS) returns golden's field tuple instead of an id.
 """
 
 from collections.abc import Sequence
@@ -87,18 +88,61 @@ def _term_holds(tables: dict, packed_pseudo_ids: int, term: int) -> bool:
     return pseudo_id == segment_id
 
 
-def evaluate(tables: dict, packet: Sequence[int], ports: dict | None = None) -> int:
-    """Form A id of the first matching row (0 = no match).
+def _is_form_b(tables: dict) -> bool:
+    return "GROUP_EXTRACT_OFFSETS" in tables
+
+
+def _latch_flit(tables: dict, window: int, flit: int, flit_index: int) -> int:
+    """Places a needed flit into the MAX_WIDTH window; bit MAX_WIDTH-1 is the first wire bit."""
+    if not tables["FLIT_NEEDED"][flit_index]:
+        return window
+    # flit t occupies bits [DW*(T-t)-1, DW*(T-t-1)] of the T-flit concatenation, whose low
+    # DW*T-MAX_WIDTH bits fall outside the window (the last flit may be partial)
+    data_width = tables["DATA_WIDTH"]
+    shift = data_width * (tables["N_FLITS"] - 1 - flit_index) - (
+        data_width * tables["N_FLITS"] - tables["MAX_WIDTH"]
+    )
+    if shift >= 0:
+        return window | (flit << shift)
+    return window | (flit >> -shift)
+
+
+def _extract(tables: dict, group: int, window: int) -> tuple:
+    """Fields of the winning group's signature, zero-extended; all zero when no group won."""
+    fields = [0] * tables["N_FIELDS"]
+    if group < 0:
+        return tuple(fields)
+    offsets = tables["GROUP_EXTRACT_OFFSETS"]
+    for extract in range(offsets[group], offsets[group + 1]):
+        msb = tables["EXTRACT_MSB"][extract]
+        lsb = tables["EXTRACT_LSB"][extract]
+        fields[tables["EXTRACT_FIELD"][extract]] = (window >> lsb) & (
+            (1 << (msb - lsb + 1)) - 1
+        )
+    return tuple(fields)
+
+
+def evaluate(
+    tables: dict, packet: Sequence[int], ports: dict | None = None
+) -> int | tuple:
+    """Form A: id of the first matching row (0 = no match). Form B: the first matching row's
+    fields in golden.field_order (all zero = no match).
 
     `packet` is a list of DATA_WIDTH-bit flits in arrival order; its length is the packet length.
     Flits beyond N_FLITS are ignored, and columns whose flit never arrives keep pseudo-ID 0.
     `ports` holds the static port-token values (vectors.choose_ports); designs without port
     tokens need none.
     """
+    form_b = _is_form_b(tables)
+
     # ----- per flit: comparators -> segment hits -> capture the pseudo-IDs of this flit's columns
     packed_pseudo_ids = 0
+    window = 0
 
     for flit_index, flit in enumerate(packet[: tables["N_FLITS"]]):
+        if form_b:
+            window = _latch_flit(tables, window, flit, flit_index)
+
         segment_hits = _segment_hits(tables, _comparator_bits(tables, flit, ports))
 
         for column in range(tables["N_COLUMNS"]):
@@ -134,10 +178,20 @@ def evaluate(tables: dict, packet: Sequence[int], ports: dict | None = None) -> 
 
         winning_groups.add(group)
 
-    # ----- group -> output id
     assert len(winning_groups) <= 1, f"several groups won: {sorted(winning_groups)}"
-    return tables["GROUP_IDS"][winning_groups.pop()] if winning_groups else 0
+    group = -1
+    if winning_groups:
+        group = winning_groups.pop()
+
+    # ----- group -> output id (form A) / extracted fields (form B)
+    if form_b:
+        return _extract(tables, group, window)
+    if group < 0:
+        return 0
+    return tables["GROUP_IDS"][group]
 
 
-def evaluate_design(d: Design, packet: Sequence[int], ports: dict | None = None) -> int:
+def evaluate_design(
+    d: Design, packet: Sequence[int], ports: dict | None = None
+) -> int | tuple:
     return evaluate(hls_tables(d), packet, ports)
