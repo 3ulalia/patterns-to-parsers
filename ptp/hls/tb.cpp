@@ -1,12 +1,19 @@
 #include "ptp_design.h"
+#include "tb_ports.h"
 #include <ap_axi_sdata.h>
 #include <fstream>
 #include <hls_stream.h>
 #include <iostream>
 #include <string>
 
+#if PTP_HAS_PORTS
+
+void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
+                hls::stream<ap_uint<ID_WIDTH>> &ids_out, const ports_t &ports);
+#else
 void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
                 hls::stream<ap_uint<ID_WIDTH>> &ids_out);
+#endif
 int main() {
   hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> inStream;
   hls::stream<ap_uint<ID_WIDTH>> outStream;
@@ -43,7 +50,11 @@ int main() {
     inStream.write(flit);
 
     // call the parser
+#if PTP_HAS_PORTS
+    parser_top(inStream, outStream, TB_PORTS);
+#else
     parser_top(inStream, outStream);
+#endif
 
     if (flit.last) { // last flit in the packet: compare outputs
 

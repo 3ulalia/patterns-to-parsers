@@ -17,11 +17,23 @@ def _nibble(tables: dict, flit: int, nibble_position: int) -> int:
     return (flit >> (tables["DATA_WIDTH"] - 4 - 4 * nibble_position)) & 0xF
 
 
-def _comparator_bits(tables: dict, flit: int) -> list[bool]:
-    return [
+def _token_bits(tables: dict, flit: int, ports: dict | None) -> list[bool]:
+    # same slice as emit_hls.emit_tokens_header: hi = DATA_WIDTH-1-4j, lo = hi-bits+1
+    bits = []
+    for nibble_position, token in tables["TOKENS"]:
+        shift = tables["DATA_WIDTH"] - 4 * nibble_position - token.bits
+        value = (flit >> shift) & ((1 << token.bits) - 1)
+        bits.append(token.matches(value, ports))
+    return bits
+
+
+def _comparator_bits(tables: dict, flit: int, ports: dict | None) -> list[bool]:
+    """Nibble comparators, then token comparators: the order of ALL_SEGMENT_TERMS indices."""
+    nibble_bits = [
         _nibble(tables, flit, nibble_position) == nibble_value
         for nibble_position, nibble_value in zip(tables["CMP_J"], tables["CMP_V"])
     ]
+    return nibble_bits + _token_bits(tables, flit, ports)
 
 
 def _segment_hits(tables: dict, comparator_bits: list[bool]) -> list[bool]:
@@ -75,17 +87,19 @@ def _term_holds(tables: dict, packed_pseudo_ids: int, term: int) -> bool:
     return pseudo_id == segment_id
 
 
-def evaluate(tables: dict, packet: Sequence[int]) -> int:
+def evaluate(tables: dict, packet: Sequence[int], ports: dict | None = None) -> int:
     """Form A id of the first matching row (0 = no match).
 
     `packet` is a list of DATA_WIDTH-bit flits in arrival order; its length is the packet length.
     Flits beyond N_FLITS are ignored, and columns whose flit never arrives keep pseudo-ID 0.
+    `ports` holds the static port-token values (vectors.choose_ports); designs without port
+    tokens need none.
     """
     # ----- per flit: comparators -> segment hits -> capture the pseudo-IDs of this flit's columns
     packed_pseudo_ids = 0
 
     for flit_index, flit in enumerate(packet[: tables["N_FLITS"]]):
-        segment_hits = _segment_hits(tables, _comparator_bits(tables, flit))
+        segment_hits = _segment_hits(tables, _comparator_bits(tables, flit, ports))
 
         for column in range(tables["N_COLUMNS"]):
             if tables["COLUMN_FLIT_INDICES"][column] == flit_index:
@@ -125,5 +139,5 @@ def evaluate(tables: dict, packet: Sequence[int]) -> int:
     return tables["GROUP_IDS"][winning_groups.pop()] if winning_groups else 0
 
 
-def evaluate_design(d: Design, packet: Sequence[int]) -> int:
-    return evaluate(hls_tables(d), packet)
+def evaluate_design(d: Design, packet: Sequence[int], ports: dict | None = None) -> int:
+    return evaluate(hls_tables(d), packet, ports)

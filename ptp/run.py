@@ -77,7 +77,9 @@ def generate(
     hls_mismatches = 0
     if backend == "hls":
         for p in pkts:
-            if golden.evaluate(rows, cfg, p, ports) != hls_ref.evaluate(tables, p):
+            if golden.evaluate(rows, cfg, p, ports) != hls_ref.evaluate(
+                tables, p, ports
+            ):
                 hls_mismatches += 1
     st = d.stats()
     st.update(

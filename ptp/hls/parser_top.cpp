@@ -4,10 +4,20 @@
 #include <hls_stream.h>
 
 // run on a per-flit basis.
+#if PTP_HAS_PORTS
 void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
-                hls::stream<ap_uint<ID_WIDTH>> &ids_out) {
+                hls::stream<ap_uint<ID_WIDTH>> &ids_out, const ports_t &ports)
+#else
+void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
+                hls::stream<ap_uint<ID_WIDTH>> &ids_out)
+#endif
+
+{
 #pragma HLS INTERFACE mode = axis port = flits_in
 #pragma HLS INTERFACE mode = axis port = ids_out
+#if PTP_HAS_PORTS
+#pragma HLS INTERFACE mode = s_axilite port = ports
+#endif
 #pragma HLS INTERFACE mode = ap_ctrl_none port = return
 #pragma HLS PIPELINE II = 1
 
@@ -20,7 +30,11 @@ void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
   flit = flits_in.read();
   bool last = flit.last;
 
-  ap_uint<CMP_W> comparator_bits = compare(flit.data);
+#if PTP_HAS_PORTS
+  ap_uint<CMP_W> comparator_bits = compare(flit.data, ports);
+#else
+  ap_uint<CMP_W> comparator_bits = compare(flit.data, {});
+#endif
   ap_uint<SEG_W> segment_bits = segment_hits(comparator_bits);
   ap_uint<PID_W> captured = capture(pseudo_id, segment_bits, flit_index);
   if (last) {

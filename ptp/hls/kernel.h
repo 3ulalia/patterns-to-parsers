@@ -1,5 +1,6 @@
 #pragma once
 #include "ptp_design.h"
+#include "ptp_tokens.h"
 
 #ifndef PTP_OR_ENCODE
 #define PTP_OR_ENCODE 0
@@ -8,12 +9,19 @@ inline int extract_nibble(const ap_uint<DATA_WIDTH> &flit,
                           int nibble_position) {
   return (flit >> (DATA_WIDTH - 4 - 4 * nibble_position)) & 0xF;
 };
-inline ap_uint<CMP_W> compare(const ap_uint<DATA_WIDTH> &flit) {
+
+inline ap_uint<CMP_W> compare(const ap_uint<DATA_WIDTH> &flit,
+                              const ports_t &ports) {
   ap_uint<CMP_W> out = 0;
 
   for (int pos = 0; pos < N_NIBBLE_COMPARATORS; pos++) {
 #pragma HLS unroll
     out[pos] = CMP_V[pos] == extract_nibble(flit, CMP_J[pos]);
+  }
+
+  if constexpr (N_TOKEN_COMPARATORS > 0) {
+    out.range(N_COMPARATORS - 1, N_NIBBLE_COMPARATORS) =
+        token_bits(flit, ports);
   }
   return out;
 };
