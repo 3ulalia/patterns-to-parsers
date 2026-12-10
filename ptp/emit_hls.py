@@ -68,29 +68,27 @@ def _used_ports(d: Design):
 
 
 def _tok_expr(t: tk.Token, hi: int, lo: int) -> str:
-    sl, B = f"data_in[{hi}:{lo}]", t.bits
+    bits = t.bits
+    sl = f"flit.range({hi}, {lo})"
     if t.is_port:
-        p = t.port_names()
+        port_names = t.port_names()
         if t.opcode == "RANGE":
-            return f"({sl} >= {p[0]}) && ({sl} < {p[1]})"
+            return f"({sl} >= ports.{port_names[0]}) && ({sl} < ports.{port_names[1]})"
         if t.opcode == "NE":
-            return f"({sl} != {p[0]})"
-        return " || ".join(f"({sl} == {n})" for n in p)
+            return f"({sl} != ports.{port_names[0]})"
+        return " || ".join(f"({sl} == ports.{name})" for name in port_names)
     v = t.values
     if t.opcode == "RANGE":
-        return f"({sl} >= {B}'h{v[0]:X}) && ({sl} < {B}'h{v[1]:X})"
+        return f'({sl} >= ap_uint<{bits}>("{v[0]:X}",16)) && ({sl} < ap_uint<{bits}>("{v[1]:X}", 16))'
     if t.opcode == "NE":
-        return f"({sl} != {B}'h{v[0]:X})"
-    return " || ".join(f"({sl} == {B}'h{x:X})" for x in v)
+        return f'({sl} != ap_uint<{bits}>("{v[0]:X}", 16))'
+    return " || ".join(f'({sl} == ap_uint<{bits}>("{x:X}", 16))' for x in v)
 
 
 # ------------------------------------------------------------------ core
 
 
 def hls_tables(d: Design) -> dict:
-    if len(d.tok_comps) != 0:
-        raise NotImplementedError("we're getting to it")
-
     if d.form == "B":
         raise NotImplementedError("also getting to it")
 
@@ -129,6 +127,7 @@ def hls_tables(d: Design) -> dict:
         "CMP_V": [
             v for _, v in d.comparators
         ],  # values to compare against per comparator
+        "TOKENS": d.tok_comps,  # NOTE: Python-only (!!) tokens
     }
 
     # ----- Write segment read_write values -----
@@ -289,6 +288,38 @@ def hls_tables(d: Design) -> dict:
     return master_dict
 
 
+def emit_tokens_header(d: Design, path: str) -> None:
+    """Emits a header file corresponding to the tokens and ports to be parsed by the Design passed."""
+
+    data_width = d.config.data_width
+
+    with open(path, "w") as f:
+        f.write("#pragma once\n")
+
+        f.write("#include <ap_int.h>\n")
+        f.write('#include "ptp_design.h"\n')
+
+        used = _used_ports(d)
+
+        f.write("struct ports_t {\n")
+        f.writelines(f"    ap_uint<{width}> {name};\n" for (name, width) in used)
+        f.write("};\n")
+
+        f.write(
+            "inline ap_uint<TOK_W> token_bits(const ap_uint<DATA_WIDTH>& flit, const ports_t& ports) {\n"
+        )
+        f.write("    ap_uint<TOK_W> out = 0;\n")
+
+        for idx, (nibble_pos, token) in enumerate(d.tok_comps):
+            hi = data_width - 1 - (4 * nibble_pos)
+            lo = hi - token.bits + 1
+            f.write(
+                f"    out[{idx}] = {_tok_expr(token, hi, lo)}; // {token.id} {token.opcode}{' port ' + token.prefix if token.is_port else ''}\n"
+            )
+
+        f.write("    return out;\n}\n")
+
+
 def emit_hls_header(d: Design, path: str) -> None:
     """Emits a header file corresponding to the sizes and tables required for HLS synthesis, based
     on the design passed to it.
@@ -335,6 +366,7 @@ def emit_hls_header(d: Design, path: str) -> None:
         ("PID_W", "int", pad("N_PID_BITS")),
         ("ROW_W", "int", pad("N_ROWS")),
         ("OUT_W", "int", pad("N_OUTPUTS")),
+        ("TOK_W", "int", pad("N_TOKEN_COMPARATORS")),
     ]
 
     _array_names = set(map(lambda t: t[0], _ARRAYS))
@@ -355,9 +387,7 @@ def emit_hls_header(d: Design, path: str) -> None:
 
         f.write("#include <ap_int.h>\n")
 
-        if len(d.tok_comps) != 0:
-            pass
-            # f.write("inline ap_uint<N_TOKEN_COMPARATORS> token_bits(const ap_uint<DATA_WIDTH>& flit, const ports_t& p);\n")
+        f.write(f"#define PTP_HAS_PORTS {int(bool(_used_ports(d)))}\n")
 
         w_c = lambda var, val: f.write(f"constexpr int {var} = {val};\n")
 
@@ -374,11 +404,24 @@ def emit_hls_header(d: Design, path: str) -> None:
             )
 
         for variable, value in parsed_design.items():
-            if variable not in _array_names:
-                w_c(variable, value)
+            if variable != "TOKENS":  # Python-only!
+                if variable not in _array_names:
+                    w_c(variable, value)
 
         for variable, _type, value in _array_widths:
             w_c(variable, value)
 
         for arr_var, arr_t, arr_size in _ARRAYS:
             write_array(arr_var, arr_t, arr_size, parsed_design[arr_var])
+
+
+def emit_tb_ports_header(d: Design, ports: dict, path: str) -> None:
+    with open(path, "w") as f:
+        f.write("#pragma once\n")
+        f.write('#include "ptp_tokens.h"\n')
+        f.write("const ports_t TB_PORTS = {\n")
+        f.writelines(
+            f"    {ports[port_name]},  // {port_name}\n"
+            for (port_name, bits) in _used_ports(d)
+        )
+        f.write("};\n")

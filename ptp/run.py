@@ -63,6 +63,8 @@ def generate(
         parsed_opts = hls_run.parse_options(hls_options)
         tables = emit_hls.hls_tables(d)
         emit_hls.emit_hls_header(d, os.path.join(outdir, "ptp_design.h"))
+        emit_hls.emit_tokens_header(d, os.path.join(outdir, "ptp_tokens.h"))
+        emit_hls.emit_tb_ports_header(d, ports, os.path.join(outdir, "tb_ports.h"))
         hls_run.write_project(d, outdir, or_encode, part, clock, parsed_opts)
     else:
         raise ValueError(f"Unknown backend {backend}")
