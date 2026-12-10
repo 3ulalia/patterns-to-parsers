@@ -8,9 +8,11 @@ Phase 2: generate(backend="hls") writes a complete project, the CLI and runner p
 Vitis (using a fake vitis-run), and csim agrees with the vectors (marked `hls`, needs vitis-run).
 Phase 3: hls_report finds and parses csynth reports (fixture copied from a real 2023.2 run), the runner
 and CLI surface them, and csynth on the example meets II=1 and the clock target (marked `hls`).
+Phase 4a: designs with token comparators (const and port) export a TOKENS table, hls_ref agrees with
+golden under the chosen port values, ptp_tokens.h / tb_ports.h are generated, and the generated
+token_bits() agrees with golden when compiled with g++ against a functional ap_uint stub.
 """
 
-import glob
 import itertools
 import os
 import shutil
@@ -37,8 +39,17 @@ SUPPORTED = ALL + [
 ]
 SUPPORTED_IDS = IDS + [name for name, _hex, _json in REAL]
 
-# designs with token comparators (and/or form B) are Phase 4
-UNSUPPORTED = sorted(glob.glob(os.path.join(DATA, "tok_*.json")))
+# form B is Phase 4b
+UNSUPPORTED = [os.path.join(DATA, "tok_formb.json")]
+
+TOKEN_NAMES = ["tok_const", "tok_port"]
+TOKEN_CASES = [
+    (os.path.join(DATA, name + ".hex"), os.path.join(DATA, name + ".json"), None, None)
+    for name in TOKEN_NAMES
+]
+# hls_ref needs the port values for these, so plain test_parity leaves them out
+WITH_TOKENS = SUPPORTED + TOKEN_CASES
+WITH_TOKENS_IDS = SUPPORTED_IDS + TOKEN_NAMES
 
 
 def _load(hex_path, json_path, data_width, char_per_col):
@@ -123,7 +134,7 @@ def test_short_and_long_packets():
 
 
 @pytest.mark.parametrize(
-    "hex_path,json_path,data_width,char_per_col", SUPPORTED, ids=SUPPORTED_IDS
+    "hex_path,json_path,data_width,char_per_col", WITH_TOKENS, ids=WITH_TOKENS_IDS
 )
 def test_table_shapes(hex_path, json_path, data_width, char_per_col):
     tables = emit_hls.hls_tables(
@@ -188,6 +199,9 @@ HEADER_CASES = [
     ),
     ("all_wildcard", lambda: _inline("xxxxxxxx 2'd1\n", 32, 32)),
     ("only_id_zero", lambda: _inline("12xxxxxx 2'd0\n", 32, 32)),
+] + [
+    (name, lambda case=case: _load(*case))
+    for name, case in zip(TOKEN_NAMES, TOKEN_CASES)
 ]
 
 
@@ -219,6 +233,222 @@ def test_header_compiles(tmp_path, name, make_design):
     assert result.returncode == 0, result.stderr
 
 
+# ----- Phase 4a: token comparators and ports (no Vitis needed)
+
+
+def _token_design(name):
+    return _load(*TOKEN_CASES[TOKEN_NAMES.index(name)])
+
+
+@pytest.mark.parametrize("name", TOKEN_NAMES)
+def test_token_tables(name):
+    _rows, _cfg, d = _token_design(name)
+    tables = emit_hls.hls_tables(d)
+    assert tables["TOKENS"] == list(d.tok_comps)
+    assert tables["N_TOKEN_COMPARATORS"] == len(d.tok_comps) > 0
+    # token terms index past the nibble comparators, into the shared comparator vector
+    token_terms = [
+        term
+        for term in tables["ALL_SEGMENT_TERMS"]
+        if term >= tables["N_NIBBLE_COMPARATORS"]
+    ]
+    assert token_terms
+    assert all(term < tables["N_COMPARATORS"] for term in tables["ALL_SEGMENT_TERMS"])
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("name", TOKEN_NAMES)
+def test_token_parity(name, seed):
+    rows, cfg, d = _token_design(name)
+    tables = emit_hls.hls_tables(d)
+    ports = vectors.choose_ports(d, seed)
+    packets, _dropped = vectors.make_packets(d, 300, seed, ports)
+    assert packets
+    for packet in packets:
+        assert hls_ref.evaluate(tables, packet, ports) == golden.evaluate(
+            rows, cfg, packet, ports
+        ), packet
+
+
+def test_token_parity_follows_ports():
+    # guards test_token_parity: ports must change some results, or ignoring them would pass
+    rows, cfg, d = _token_design("tok_port")
+    tables = emit_hls.hls_tables(d)
+    ports_a, ports_b = vectors.choose_ports(d, 0), vectors.choose_ports(d, 1)
+    packets, _dropped = vectors.make_packets(d, 300, 0, ports_a)
+    differing = [
+        packet
+        for packet in packets
+        if golden.evaluate(rows, cfg, packet, ports_a)
+        != golden.evaluate(rows, cfg, packet, ports_b)
+    ]
+    assert differing
+    for packet in differing:
+        assert hls_ref.evaluate(tables, packet, ports_b) == golden.evaluate(
+            rows, cfg, packet, ports_b
+        )
+
+
+def test_tokens_not_in_header(tmp_path):
+    header = tmp_path / "ptp_design.h"
+    emit_hls.emit_hls_header(_token_design("tok_const")[2], str(header))
+    assert "TOKENS" not in header.read_text().replace("N_TOKEN_COMPARATORS", "")
+
+
+@pytest.mark.parametrize(
+    "name,has_ports",
+    [("tok_const", 0), ("tok_port", 1), ("full_parser", 0)],
+)
+def test_has_ports_define(tmp_path, name, has_ports):
+    make_design = dict(HEADER_CASES)[name]
+    header = tmp_path / "ptp_design.h"
+    emit_hls.emit_hls_header(make_design()[2], str(header))
+    assert f"#define PTP_HAS_PORTS {has_ports}" in header.read_text()
+
+
+def test_tokens_header_declares_ports(tmp_path):
+    _rows, _cfg, d = _token_design("tok_port")
+    path = tmp_path / "ptp_tokens.h"
+    emit_hls.emit_tokens_header(d, str(path))
+    text = path.read_text()
+    assert "struct ports_t" in text
+    assert "token_bits(" in text
+    for port_name, _width in emit_hls._used_ports(d):
+        assert port_name in text, port_name
+
+
+# Functional ap_uint for W <= 64: enough to run token_bits() and build ports_t under g++.
+AP_UINT_STUB = r"""
+#pragma once
+#include <cstdint>
+#include <string>
+#include <type_traits>
+template <int W> struct ap_uint {
+  static_assert(W >= 1 && W <= 64, "stub supports 1..64 bits");
+  static constexpr uint64_t mask_of(int width) {
+    return width >= 64 ? ~0ULL : ((1ULL << width) - 1);
+  }
+  uint64_t value = 0;
+  constexpr ap_uint() {}
+  template <typename T, typename = std::enable_if_t<std::is_integral_v<T>>>
+  constexpr ap_uint(T x) : value(static_cast<uint64_t>(x) & mask_of(W)) {}
+  template <int W2>
+  constexpr ap_uint(const ap_uint<W2> &other) : value(other.value & mask_of(W)) {}
+  ap_uint(const char *text, int radix)
+      : value(std::stoull(text, nullptr, radix) & mask_of(W)) {}
+  constexpr operator unsigned long long() const { return value; }
+  constexpr ap_uint range(int high, int low) const {
+    return ap_uint((value >> low) & mask_of(high - low + 1));
+  }
+  constexpr ap_uint operator()(int high, int low) const { return range(high, low); }
+  struct bit_reference {
+    ap_uint *word;
+    int index;
+    bit_reference &operator=(bool bit) {
+      word->value = (word->value & ~(1ULL << index)) | (uint64_t(bit) << index);
+      return *this;
+    }
+    operator bool() const { return (word->value >> index) & 1; }
+  };
+  bit_reference operator[](int index) { return {this, index}; }
+  constexpr bool operator[](int index) const { return (value >> index) & 1; }
+  template <typename T> ap_uint &operator|=(T x) { value = (value | uint64_t(x)) & mask_of(W); return *this; }
+  template <typename T> ap_uint &operator&=(T x) { value &= uint64_t(x); return *this; }
+};
+"""
+
+TOKEN_DRIVER = r"""
+#include "ptp_design.h"
+#include "ptp_tokens.h"
+#include "tb_ports.h"
+#include <cstdio>
+int main() {
+  unsigned long long flit;
+  while (std::scanf("%llx", &flit) == 1) {
+    unsigned long long bits = token_bits(ap_uint<DATA_WIDTH>(flit), TB_PORTS);
+    std::printf("%llx\n", bits);
+  }
+  return 0;
+}
+"""
+
+
+def _expected_token_bits(d, flit, ports):
+    data_width = d.config.data_width
+    bits = 0
+    for index, (nibble_position, token) in enumerate(d.tok_comps):
+        shift = data_width - 4 * nibble_position - token.bits
+        value = (flit >> shift) & ((1 << token.bits) - 1)
+        if token.matches(value, ports):
+            bits |= 1 << index
+    return bits
+
+
+@pytest.mark.skipif(not HAVE_GXX, reason="g++ missing")
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.parametrize("name", TOKEN_NAMES)
+def test_token_bits_match_golden(tmp_path, name, seed):
+    _rows, _cfg, d = _token_design(name)
+    ports = vectors.choose_ports(d, seed)
+    (tmp_path / "ap_int.h").write_text(AP_UINT_STUB)
+    emit_hls.emit_hls_header(d, str(tmp_path / "ptp_design.h"))
+    emit_hls.emit_tokens_header(d, str(tmp_path / "ptp_tokens.h"))
+    emit_hls.emit_tb_ports_header(d, ports, str(tmp_path / "tb_ports.h"))
+    (tmp_path / "driver.cpp").write_text(TOKEN_DRIVER)
+
+    build = subprocess.run(
+        [
+            "g++",
+            "-std=c++17",
+            "-Wno-unknown-pragmas",
+            f"-I{tmp_path}",
+            str(tmp_path / "driver.cpp"),
+            "-o",
+            str(tmp_path / "driver"),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert build.returncode == 0, build.stderr
+
+    packets, _dropped = vectors.make_packets(d, 300, seed, ports)
+    flits = [flit for packet in packets for flit in packet]
+    result = subprocess.run(
+        [str(tmp_path / "driver")],
+        input="".join(f"{flit:x}\n" for flit in flits),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    got = [int(line, 16) for line in result.stdout.split()]
+    expected = [_expected_token_bits(d, flit, ports) for flit in flits]
+    assert len(got) == len(flits)
+    # every comparator must be seen both true and false, or the comparison proves little
+    for index in range(len(d.tok_comps)):
+        assert {(bits >> index) & 1 for bits in expected} == {0, 1}, index
+    mismatches = [
+        (hex(flit), hex(want), hex(have))
+        for flit, want, have in zip(flits, expected, got)
+        if want != have
+    ]
+    assert not mismatches, mismatches[:10]
+
+
+@pytest.mark.parametrize("name", TOKEN_NAMES)
+def test_generate_hls_token_headers(tmp_path, name):
+    hex_path, json_path, _data_width, _char_per_col = TOKEN_CASES[
+        TOKEN_NAMES.index(name)
+    ]
+    _d, stats, _n_flits = run.generate(
+        hex_path, json_path, str(tmp_path), packets=50, backend="hls"
+    )
+    tb_ports = (tmp_path / "tb_ports.h").read_text()
+    assert "TB_PORTS" in tb_ports
+    for port_name in stats["ports"]:
+        assert port_name in tb_ports, port_name
+
+
 # ----- Phase 2: project generation (no Vitis needed)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -227,6 +457,8 @@ EXAMPLE_JSON = os.path.join(REPO, "examples", "02_pir_to_rtl", "headers.json")
 
 PROJECT_FILES = [
     "ptp_design.h",
+    "ptp_tokens.h",
+    "tb_ports.h",
     "kernel.h",
     "parser_top.cpp",
     "tb.cpp",
@@ -251,7 +483,7 @@ def _braces_balanced(text):
 
 
 @pytest.mark.parametrize(
-    "hex_path,json_path,data_width,char_per_col", SUPPORTED, ids=SUPPORTED_IDS
+    "hex_path,json_path,data_width,char_per_col", WITH_TOKENS, ids=WITH_TOKENS_IDS
 )
 def test_generate_hls(tmp_path, hex_path, json_path, data_width, char_per_col):
     _d, stats, _n_flits = run.generate(
@@ -419,8 +651,8 @@ def test_cli_hls_sim_fail(tmp_path, monkeypatch, capsys):
 # ----- Phase 2: C simulation (needs vitis-run; select with `-m hls`)
 
 HAVE_VITIS = bool(shutil.which(hls_run.VITIS_RUN))
-CSIM_CASES = SUPPORTED + [(EXAMPLE_HEX, EXAMPLE_JSON, None, None)]
-CSIM_IDS = SUPPORTED_IDS + ["example_02"]
+CSIM_CASES = WITH_TOKENS + [(EXAMPLE_HEX, EXAMPLE_JSON, None, None)]
+CSIM_IDS = WITH_TOKENS_IDS + ["example_02"]
 
 
 def _csim(outdir, hex_path, json_path, data_width, char_per_col, or_encode=False):
