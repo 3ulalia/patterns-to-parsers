@@ -89,8 +89,53 @@ def _tok_expr(t: tk.Token, hi: int, lo: int) -> str:
 
 
 def hls_tables(d: Design) -> dict:
+    b_dict = {}
+
     if d.form == "B":
-        raise NotImplementedError("also getting to it")
+        # we got to it!
+        order = field_order(d.rows)
+        data_width = d.config.data_width
+        num_flits = d.config.num_flits
+        max_width = d.config.max_width
+
+        field_offsets = []
+        current_offset = 0
+        for field in order:
+            field_offsets.append(current_offset)
+            current_offset += d.config.field_widths[field]
+
+        group_offsets = [0]
+        fields = []
+        msbs = []
+        lsbs = []
+        for sig in d.groups:
+            for name, msb, lsb in sig:
+                fields.append(order.index(name))
+                msbs.append(msb)
+                lsbs.append(lsb)
+            group_offsets.append(len(fields))
+
+        needed_groups = set()
+        for sig in d.groups:
+            for _name, msb, lsb in sig:
+                needed_groups.update(
+                    range(
+                        (max_width - 1 - msb) // data_width,
+                        (max_width - 1 - lsb) // data_width + 1,  # no parens silly
+                    )
+                )
+
+        b_dict = {
+            "N_FIELDS": len(order),
+            "N_EXTRACTS": len(fields),
+            "FIELD_WIDTHS": [d.config.field_widths[name] for name in order],
+            "FIELD_OFFSETS": field_offsets,
+            "GROUP_EXTRACT_OFFSETS": group_offsets,
+            "EXTRACT_FIELD": fields,
+            "EXTRACT_MSB": msbs,
+            "EXTRACT_LSB": lsbs,
+            "FLIT_NEEDED": [i in needed_groups for i in range(num_flits)],
+        }
 
     n_pid_bits = sum([c.width for c in d.columns])
     n_comparators = len(d.comparators) + len(d.tok_comps)
@@ -104,6 +149,9 @@ def hls_tables(d: Design) -> dict:
 
     master_dict = {
         "DATA_WIDTH": data_width,  # width of the data
+        "RESULT_WIDTH": idw_of(d)  # i.e. equal to ID_WIDTH
+        if d.form == "A"
+        else out_width(d),  # width of the output
         "N_FLITS": d.config.num_flits,  # number of flits per window
         "MAX_WIDTH": d.config.max_width,  # max data width
         "N_NIBBLE_COMPARATORS": len(
@@ -128,7 +176,7 @@ def hls_tables(d: Design) -> dict:
             v for _, v in d.comparators
         ],  # values to compare against per comparator
         "TOKENS": d.tok_comps,  # NOTE: Python-only (!!) tokens
-    }
+    } | b_dict
 
     # ----- Write segment read_write values -----
 
@@ -335,6 +383,8 @@ def emit_hls_header(d: Design, path: str) -> None:
             parsed_design["N_PID_BITS"],
             parsed_design["N_COMPARATORS"],
             parsed_design["DATA_WIDTH"],
+            parsed_design["MAX_WIDTH"],
+            parsed_design["RESULT_WIDTH"],
         ]
     )
 
@@ -357,8 +407,21 @@ def emit_hls_header(d: Design, path: str) -> None:
         ("ROW_TERM_SEGMENT_IDS", "int", pad("N_ROW_TERMS")),
         ("ROW_MASK_OFFSETS", "int", "N_ROWS + 1"),
         ("ROW_MASK_INDICES", "int", pad("N_MASKS")),
-        ("GROUP_IDS", "unsigned long long", pad("N_OUTPUTS")),
-    ]
+    ] + (
+        [
+            ("GROUP_IDS", "unsigned long long", pad("N_OUTPUTS")),
+        ]
+        if d.form == "A"
+        else [
+            ("FIELD_WIDTHS", "int", pad("N_FIELDS")),
+            ("FIELD_OFFSETS", "int", pad("N_FIELDS")),
+            ("GROUP_EXTRACT_OFFSETS", "int", "N_OUTPUTS + 1"),
+            ("EXTRACT_FIELD", "int", pad("N_EXTRACTS")),
+            ("EXTRACT_MSB", "int", pad("N_EXTRACTS")),
+            ("EXTRACT_LSB", "int", pad("N_EXTRACTS")),
+            ("FLIT_NEEDED", "bool", pad("N_FLITS")),
+        ]
+    )
 
     _array_widths = [  # (name, element type, C++ value expression)
         ("CMP_W", "int", pad("N_COMPARATORS")),
@@ -388,6 +451,7 @@ def emit_hls_header(d: Design, path: str) -> None:
         f.write("#include <ap_int.h>\n")
 
         f.write(f"#define PTP_HAS_PORTS {int(bool(_used_ports(d)))}\n")
+        f.write(f"#define PTP_FORM_B {int(d.form == 'B')}\n")
 
         w_c = lambda var, val: f.write(f"constexpr int {var} = {val};\n")
 
@@ -422,6 +486,6 @@ def emit_tb_ports_header(d: Design, ports: dict, path: str) -> None:
         f.write("const ports_t TB_PORTS = {\n")
         f.writelines(
             f"    {ports[port_name]},  // {port_name}\n"
-            for (port_name, bits) in _used_ports(d)
+            for (port_name, _bits) in _used_ports(d)
         )
         f.write("};\n")

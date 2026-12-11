@@ -2,7 +2,8 @@
 per-column pseudo-IDs from the current flit, latches with flit-index enables (cleared at SOP),
 registered lookup with first-row-wins masks, result two cycles after the valid EOP flit.  Form B also latches the flits
 of the window and builds the extraction OR."""
-from typing import Dict, Sequence
+
+from collections.abc import Sequence
 
 from . import golden
 from . import tokens as tk
@@ -10,7 +11,7 @@ from .design import Design, has_token
 
 
 class Model:
-    def __init__(self, d: Design, ports: Dict[str, int] = None):
+    def __init__(self, d: Design, ports: dict[str, int] = None):
         self.d = d
         self.cfg = d.config
         self.ports = ports or {}
@@ -29,14 +30,20 @@ class Model:
                 for i in pos:
                     key |= int(g[i], 16) << (4 * i)
                 shapes.setdefault(pos, {})[key] = c.seg_id[g]
-            self.col_tabs.append(([(pos, tab) for pos, tab in shapes.items()], tok_segs))
+            self.col_tabs.append(
+                ([(pos, tab) for pos, tab in shapes.items()], tok_segs)
+            )
         self.npf = npf
         self.pid = [0] * len(d.columns)
         self.t_cur = 0
         self.eop_d = 0
         self.fl = [0] * self.cfg.num_flits
-        self.need = [r.index for r in d.rows if d.live[r.index] and d.group_of[r.index] >= 0]
-        self.raw_rows = sorted(set(self.need) | {e for i in self.need for e in d.masks[i]})
+        self.need = [
+            r.index for r in d.rows if d.live[r.index] and d.group_of[r.index] >= 0
+        ]
+        self.raw_rows = sorted(
+            set(self.need) | {e for i in self.need for e in d.masks[i]}
+        )
         self.result = None
 
     def _nib(self, flit, c, i):
@@ -92,7 +99,11 @@ class Model:
     def lookup(self):
         """Set of selected group indices (row wire & ~(earlier rows' wires), OR per group)."""
         raw = {i: self.row_hit(i) for i in self.raw_rows}
-        sel = {self.d.group_of[i] for i in self.need if raw[i] and not any(raw[e] for e in self.d.masks[i])}
+        sel = {
+            self.d.group_of[i]
+            for i in self.need
+            if raw[i] and not any(raw[e] for e in self.d.masks[i])
+        }
         assert len(sel) <= 1, "group selects not one-hot (priority masks broken)"
         return sel
 
@@ -116,7 +127,9 @@ class Model:
     def step(self, flit: int, valid: int, sop: int, eop: int):
         """One clock edge (accepted-flit strobes).  Returns the result visible after the edge
         (None when no result beat)."""
-        res = self.value(self.lookup()) if self.eop_d else None   # registered pids / latches, before the edge
+        res = (
+            self.value(self.lookup()) if self.eop_d else None
+        )  # registered pids / latches, before the edge
         new_eop_d = int(valid and eop)
         if valid:
             T = self.cfg.num_flits
@@ -136,8 +149,8 @@ class Model:
 golden_hex = "0123456789abcdef"
 
 
-def evaluate(d: Design, packet: Sequence[int], ports: Dict[str, int] = None):
-    m = Model(d, ports)
+def evaluate(d: Design, packet: Sequence[int], ports: dict[str, int] | None = None):
+    m = Model(d, ports or {})
     n = len(packet)
     res = None
     for i, f in enumerate(packet):

@@ -9,20 +9,21 @@
 #if PTP_HAS_PORTS
 
 void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
-                hls::stream<ap_uint<ID_WIDTH>> &ids_out, const ports_t &ports);
+                hls::stream<ap_uint<RESULT_WIDTH>> &ids_out,
+                const ports_t &ports);
 #else
 void parser_top(hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> &flits_in,
-                hls::stream<ap_uint<ID_WIDTH>> &ids_out);
+                hls::stream<ap_uint<RESULT_WIDTH>> &ids_out);
 #endif
 int main() {
   hls::stream<ap_axiu<DATA_WIDTH, 0, 0, 0>> inStream;
-  hls::stream<ap_uint<ID_WIDTH>> outStream;
+  hls::stream<ap_uint<RESULT_WIDTH>> outStream;
 
   ap_axiu<DATA_WIDTH, 0, 0, 0> flit;
   flit.keep = -1; // we don't use these; set to all ones
   flit.strb = -1;
-  ap_uint<ID_WIDTH> expected_output = 0;
-  ap_uint<ID_WIDTH> actual_output = 0;
+  ap_uint<RESULT_WIDTH> expected_output = 0;
+  ap_uint<RESULT_WIDTH> actual_output = 0;
 
   std::ifstream flits_file("vec_flits.hex");
   std::ifstream ctrl_file("vec_ctrl.hex");

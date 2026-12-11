@@ -141,6 +141,7 @@ inline ap_uint<OUT_W> winning_group(const ap_uint<ROW_W> &match_bits) {
   return out;
 };
 
+#if !PTP_FORM_B
 inline ap_uint<ID_WIDTH> group_to_id(const ap_uint<OUT_W> &group) {
 
   ap_uint<ID_WIDTH> out = 0;
@@ -156,3 +157,24 @@ inline ap_uint<ID_WIDTH> group_to_id(const ap_uint<OUT_W> &group) {
   }
   return out;
 };
+
+#else
+inline ap_uint<RESULT_WIDTH> group_to_result(const ap_uint<OUT_W> &group,
+                                             const ap_uint<MAX_WIDTH> &window) {
+  ap_uint<RESULT_WIDTH> out = 0;
+  for (int group_number = 0; group_number < N_OUTPUTS; group_number++) {
+#pragma HLS unroll
+    if (group[group_number]) {
+      for (int ex_off = GROUP_EXTRACT_OFFSETS[group_number];
+           ex_off < GROUP_EXTRACT_OFFSETS[group_number + 1]; ex_off++) {
+#pragma HLS unroll
+        out |= ((ap_uint<RESULT_WIDTH>)window.range(EXTRACT_MSB[ex_off],
+                                                    EXTRACT_LSB[ex_off]))
+               << FIELD_OFFSETS[EXTRACT_FIELD[ex_off]];
+      }
+    }
+  }
+
+  return out;
+}
+#endif
