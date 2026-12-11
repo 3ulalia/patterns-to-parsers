@@ -1,6 +1,8 @@
 # AI-generated (Claude, Anthropic); review before relying on it.
-# U280 build of examples/02_pir_to_rtl, structured after OCT-FPGA/udp-network-demo (2023.1).
+# U280 build of a PIR design (default examples/02_pir_to_rtl), structured after OCT-FPGA/udp-network-demo (2023.1).
 #   make -j3 all [TARGET=hw|hw_emu] [FREQ_MHZ=125] [PACKETS=2000]   (-j3 compiles the 3 kernels at once)
+#   make all PIR=../../ptp/tests/data/formb/formb_cross.hex JSON=../../ptp/tests/data/formb/formb_cross.json
+#       (outputs go to build/<DESIGN>/, DESIGN defaults to the JSON's basename)
 #   make all STRATEGIES="Performance_Explore Performance_ExtraTimingOpt"   (2 implementation strategies in parallel)
 #   make run [TARGET=...]      (hw_emu runs the emulator on the build machine)
 #   make clean | cleanall
@@ -32,9 +34,14 @@ IMPL_FLAGS := --vivado.impl.strategies "$(subst $(space),$(comma),$(strip $(STRA
 endif
 
 REPO     := $(abspath ../..)
-EXAMPLE  := $(REPO)/examples/02_pir_to_rtl
-GEN      := build/gen
-BUILD    := build/$(TARGET)
+PIR      ?= $(REPO)/examples/02_pir_to_rtl/headers.pir
+JSON     ?= $(REPO)/examples/02_pir_to_rtl/headers.json
+# per-design build tree, so switching PIR/JSON never reuses another design's sources or xclbin
+DESIGN   ?= $(basename $(notdir $(JSON)))
+PIR_PATH := $(abspath $(PIR))
+JSON_PATH:= $(abspath $(JSON))
+GEN      := build/$(DESIGN)/gen
+BUILD    := build/$(DESIGN)/$(TARGET)
 XCLBIN   := $(BUILD)/parser.xclbin
 HOST_EXE := build/parser_host
 CLOCK_NS := $(shell python3 -c "print(1000 / $(FREQ_MHZ))")
@@ -57,8 +64,8 @@ xclbin: $(XCLBIN)
 exe: $(HOST_EXE)
 
 # step 1: kernel sources (ptp_design.h, kernel.h, parser_top.cpp) and test vectors
-$(GEN)/parser_top.cpp: $(EXAMPLE)/headers.pir $(EXAMPLE)/headers.json $(wildcard $(REPO)/ptp/*.py $(REPO)/ptp/hls/*)
-	PYTHONPATH=$(REPO) python3 -m ptp.run $(EXAMPLE)/headers.pir $(EXAMPLE)/headers.json \
+$(GEN)/parser_top.cpp: $(PIR_PATH) $(JSON_PATH) $(wildcard $(REPO)/ptp/*.py $(REPO)/ptp/hls/*)
+	PYTHONPATH=$(REPO) python3 -m ptp.run $(PIR_PATH) $(JSON_PATH) \
 	    -o $(GEN) --backend hls --packets $(PACKETS) --clock $(CLOCK_NS)
 
 # step 2: one .xo per kernel; separate temp/log/report dirs so make -j3 runs don't collide
