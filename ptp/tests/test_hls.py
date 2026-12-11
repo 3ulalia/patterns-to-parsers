@@ -459,6 +459,51 @@ def test_generate_hls_token_headers(tmp_path, name):
         assert port_name in tb_ports, port_name
 
 
+@pytest.mark.parametrize(
+    "hex_path,json_path,data_width,char_per_col", ALL_HLS, ids=ALL_HLS_IDS
+)
+def test_ports_hex(tmp_path, hex_path, json_path, data_width, char_per_col):
+    # vec_ports.hex feeds the U280 host's s_axilite writes: "<width> <hex value>" per port,
+    # in ports_t field order, and only for designs with port tokens
+    _rows, _cfg, d = _load(hex_path, json_path, data_width, char_per_col)
+    ports = vectors.choose_ports(d, 0)
+    path = tmp_path / "vec_ports.hex"
+    emit_hls.emit_ports_hex(d, ports, str(path))
+    used_ports = emit_hls._used_ports(d)
+    if not used_ports:
+        assert not path.exists()
+        return
+    lines = path.read_text().splitlines()
+    assert len(lines) == len(used_ports)
+    for line, (port_name, width) in zip(lines, used_ports):
+        width_text, value_text = line.split()[:2]
+        assert int(width_text) == width, line
+        value = int(value_text, 16)
+        assert value == ports[port_name], line
+        assert value < 1 << width, line
+
+
+@pytest.mark.parametrize("name", ["tok_port", "formb_ports", "tok_const"])
+def test_generate_hls_ports_hex(tmp_path, name):
+    case = dict(zip(ALL_HLS_IDS, ALL_HLS))[name]
+    d, stats, _n_flits = run.generate(
+        case[0],
+        case[1],
+        str(tmp_path),
+        case[2],
+        packets=20,
+        char_per_col=case[3],
+        backend="hls",
+    )
+    path = tmp_path / "vec_ports.hex"
+    assert path.exists() == bool(emit_hls._used_ports(d))
+    if path.exists():
+        values = [int(line.split()[1], 16) for line in path.read_text().splitlines()]
+        assert values == [
+            stats["ports"][port_name] for port_name, _w in emit_hls._used_ports(d)
+        ]
+
+
 # ----- Phase 4b: form B, field extraction (no Vitis needed)
 
 
