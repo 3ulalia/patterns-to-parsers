@@ -65,6 +65,7 @@ def generate(
         emit_hls.emit_hls_header(d, os.path.join(outdir, "ptp_design.h"))
         emit_hls.emit_tokens_header(d, os.path.join(outdir, "ptp_tokens.h"))
         emit_hls.emit_tb_ports_header(d, ports, os.path.join(outdir, "tb_ports.h"))
+        emit_hls.emit_ports_hex(d, ports, os.path.join(outdir, "vec_ports.hex"))
         hls_run.write_project(d, outdir, or_encode, part, clock, parsed_opts)
     else:
         raise ValueError(f"Unknown backend {backend}")

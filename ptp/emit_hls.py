@@ -489,3 +489,12 @@ def emit_tb_ports_header(d: Design, ports: dict, path: str) -> None:
             for (port_name, _bits) in _used_ports(d)
         )
         f.write("};\n")
+
+
+def emit_ports_hex(d: Design, ports: dict, path: str) -> None:
+    if not _used_ports(d):
+        return
+    with open(path, "w") as f:
+        f.writelines(
+            f"{bits} {ports[name]:X} // {name}\n" for name, bits in _used_ports(d)
+        )
