@@ -61,7 +61,7 @@ int main() {
 
       std::getline(exp_file, exp_line);
 
-      expected_output = ap_uint<ID_WIDTH>(exp_line.c_str(), 16);
+      expected_output = ap_uint<RESULT_WIDTH>(exp_line.c_str(), 16);
 
       if (outStream.empty()) {
         std::cout << "MISMATCH on packet " << packet_index
