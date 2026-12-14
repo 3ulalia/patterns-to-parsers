@@ -44,7 +44,7 @@ int main() {
   while (std::getline(flits_file, flits_line) &&
          std::getline(ctrl_file, ctrl_line)) {
 
-    flit.data = ap_uint<DATA_WIDTH>(flits_line.c_str(), 16);
+    flit.data = ap_uint<DATA_WIDTH>(("0x" + flits_line).c_str(), 16);
     flit.last = std::stoi(ctrl_line, nullptr, 16) & 1;
 
     // write the current flit into the stream
@@ -61,7 +61,7 @@ int main() {
 
       std::getline(exp_file, exp_line);
 
-      expected_output = ap_uint<RESULT_WIDTH>(exp_line.c_str(), 16);
+      expected_output = ap_uint<RESULT_WIDTH>(("0x" + exp_line).c_str(), 16);
 
       if (outStream.empty()) {
         std::cout << "MISMATCH on packet " << packet_index
