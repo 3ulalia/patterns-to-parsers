@@ -162,7 +162,9 @@ def _run_point(
     if rep["interval"] and rep["estimated_clock"]:
         # Mbit/s at the clock csynth estimates it can reach
         row["throughput_mbps"] = round(
-            d.config.data_width * (1000 / rep["estimated_clock"]) / rep["interval"],
+            d.config.data_width
+            * (1000 / max(rep["target_clock"], rep["estimated_clock"]))
+            / rep["interval"],
             1,
         )
     return row
