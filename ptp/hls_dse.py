@@ -166,22 +166,16 @@ def pareto_front(
         i
         for i in pairs  # all objectives
         if (
-            i[0] <= point[0] and i[1] >= point[1]
+            i[0] <= point[0] and i[1] >= (point[1] * (1.0 + thrpt_epsilon))
         )  # that are at least as good in both dims
-        and (
-            i[0] < point[0] or (i[1] * (1.0 + thrpt_epsilon)) > point[1]
-        )  # and strictly better in one
     }
 
     dominates = lambda pairs, point: {
         i
         for i in pairs  # all objectives
         if (
-            i[0] >= point[0] and i[1] <= point[1]
+            i[0] >= point[0] and (i[1] * (1.0 + thrpt_epsilon)) <= point[1]
         )  # that are at least as good in both dims
-        and (
-            i[0] > point[0] or i[1] < (point[1] * (1.0 + thrpt_epsilon))
-        )  # and strictly worse in one
     }
 
     skyline = set()
