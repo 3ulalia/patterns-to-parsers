@@ -392,3 +392,15 @@ def test_cli_impl_only_reuses_results(tmp_path, monkeypatch):
     (row,) = _read_csv(outdir / "impl.csv")
     assert row["hls_throughput_mbps"] == "32000.0"
     assert len(_read_csv(outdir / "results.csv")) == 1
+
+
+def test_cli_impl_only_uses_results_columns(tmp_path, monkeypatch):
+    # the space lost an axis after the sweep; results.csv still has it
+    _stub_run(monkeypatch, {"point_0": (True, _report(100, 2.5))})
+    outdir = _main(tmp_path, _space(tmp_path, {"data_width": [64], "balance": ["on"]}))
+
+    _stub_impl(monkeypatch, {"point_0": 2.0})
+    _main(tmp_path, _space(tmp_path, {"data_width": [64]}), "--impl-only")
+    (row,) = _read_csv(outdir / "impl.csv")
+    assert row["balance"] == "on"
+    assert _read_csv(outdir / "pareto.csv")[0]["balance"] == "on"

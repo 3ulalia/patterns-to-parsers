@@ -546,10 +546,13 @@ def main(argv=None):
 
     if arguments.impl_only:
         with open(output, newline="") as f:
+            reader = csv.DictReader(f)
             backend_results = [
-                {key: _cell(value) for key, value in row.items()}
-                for row in csv.DictReader(f)
+                {key: _cell(value) for key, value in row.items()} for row in reader
             ]
+        # the space file may have changed since the sweep; the CSV's own columns are what ran
+        fieldnames = reader.fieldnames
+        axis_columns = fieldnames[1 : fieldnames.index("ptp_est")]
     else:
         frontend_results = sweep_frontend(hex_path, space_path, json_path, K)
         if not frontend_results:
