@@ -237,7 +237,8 @@ def test_implement_rtl_synthesis_then_two_passes(tmp_path, monkeypatch):
         ("rtl_0/pass1", "impl", 1.5),
         ("rtl_0/pass2", "impl", 1.84),
         ("rtl_0/syn", "synth", 1.6),
-        ("rtl_1/pass1", "impl", 1.0),
+        # the RTL's 1.0 ns synthesis is below the 1.29 ns clock-network floor
+        ("rtl_1/pass1", "impl", 1.29),
         ("rtl_1/pass2", "impl", 2.3),
         ("rtl_1/syn", "synth", 1.8),
     ]
@@ -248,3 +249,53 @@ def test_implement_rtl_synthesis_then_two_passes(tmp_path, monkeypatch):
     # the RTL takes a flit per cycle, whatever the HLS point's interval
     assert point_1["rtl_impl_throughput_mbps"] == 32000.0
     assert point_2["rtl_impl_throughput_mbps"] == 51200.0
+
+
+def test_implement_caps_at_the_clock_network_limit(tmp_path, monkeypatch):
+    # 775 MHz: no period below 1.29 ns
+    hls_calls, _rtl_calls = _stub_export(
+        monkeypatch,
+        {
+            ("point_0", "impl_pass1"): (1.2, 500),  # beats the floor: no pass 2
+            ("point_1", "impl_pass1"): (1.35, 500),  # pass 2 would rerun at the floor
+            ("point_2", "impl_pass1"): (1.5, 500),
+            ("point_2", "impl_pass2"): (1.3, 500),
+        },
+    )
+    rows = [
+        _passing_row("point_0", syn_period=1.1),
+        _passing_row("point_1", syn_period=1.3),
+        _passing_row("point_2", syn_period=1.4),
+    ]
+    point_0, point_1, point_2 = _implement(tmp_path, rows)
+    assert sorted(hls_calls) == [
+        ("point_0", "impl_pass1", 1.29),
+        ("point_1", "impl_pass1", 1.3),
+        ("point_1", "impl_pass2", 1.29),
+        ("point_2", "impl_pass1", 1.4),
+        ("point_2", "impl_pass2", 1.38),
+    ]
+    assert point_0["hls_impl_achieved_period"] == 1.2
+    assert point_0["hls_impl_period"] == 1.29
+    assert point_0["hls_impl_fmax_mhz"] == 775.2
+    assert point_0["hls_impl_throughput_mbps"] == round(64 * 1000 / 1.29, 1)
+    assert point_1["hls_impl_period"] == 1.35
+    assert point_2["hls_impl_period"] == 1.3
+
+
+def test_pass_stops_when_the_next_constraint_repeats(tmp_path, monkeypatch):
+    hls_calls, _rtl_calls = _stub_export(
+        monkeypatch, {("point_0", "impl_pass1"): (1.35, 500)}
+    )
+    _implement(tmp_path, [_passing_row("point_0", syn_period=1.0)])
+    # pass 1 at the floor; TIGHTEN x 1.35 is below it, so pass 2 would repeat pass 1
+    assert hls_calls == [("point_0", "impl_pass1", 1.29)]
+
+
+def test_synthesis_period_is_capped(tmp_path, monkeypatch):
+    _stub_export(monkeypatch, {("point_0", "syn"): (1.0, 700)})
+    (row,) = hls_impl.synthesize(
+        str(tmp_path), [_passing_row("point_0")], lambda row: 2.5, fmax_cap_mhz=500
+    )
+    assert row["hls_syn_achieved_period"] == 1.0
+    assert row["hls_syn_period"] == 2.0

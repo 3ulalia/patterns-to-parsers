@@ -7,19 +7,25 @@ DSE driver. Stages, each reading the previous stage's CSV and writing its own in
   frontier  Pareto front of post-synthesis LUTs vs throughput  -> pareto.csv
   impl      hls_impl: Fmax of the front and its RTL counterparts, the better of two
             implementation passes (pass 1 at the post-synthesis period)  -> impl.csv
-Synthesis is constrained at each point's HLS clock.
+Synthesis is constrained at each point's HLS clock. run.json records the axes and, per stage, when
+it ran, the commit, the Vitis and Vivado installs, and the settings.
 
 python3 -m ptp.dse <pir> [json] --space space.json -o dse_out [--from STAGE] [--to STAGE]
                    [--points p1,p2,...] [--prune K] [--jobs N] [--vivado-jobs N]
-                   [--packets N] [--part P]
+                   [--packets N] [--part P] [--epsilon E] [--fmax-cap MHZ]
 """
 
 import argparse
 import csv
+import datetime
 import json
 import os
+import shutil
+import subprocess
+import time
 
-from ptp import hls_dse, hls_impl
+from ptp import hls_dse, hls_impl, vivado_run
+from ptp.hls_run import VITIS_RUN
 
 STAGES = ("sweep", "syn", "frontier", "impl")
 OUTPUTS = {
@@ -61,6 +67,52 @@ def _write_csv(path, rows):
         writer.writerows(rows)
 
 
+def _read_run(outdir):
+    path = os.path.join(outdir, "run.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def _write_run(outdir, run):
+    with open(os.path.join(outdir, "run.json"), "w") as f:
+        json.dump(run, f, indent=2)
+
+
+def _git(*arguments):
+    result = subprocess.run(
+        ["git", *arguments],
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _install(program):
+    # the resolved path carries the version, e.g. .../Vitis/2023.2/bin/vitis-run
+    path = shutil.which(program)
+    if not path:
+        return None
+    return os.path.realpath(path)
+
+
+def _stage_metadata(arguments):
+    return {
+        "started": datetime.datetime.now().isoformat(timespec="seconds"),
+        "commit": _git("rev-parse", "HEAD") or None,
+        "uncommitted_changes": bool(
+            _git("status", "--porcelain", "--untracked-files=no")
+        ),
+        "vitis_run": _install(VITIS_RUN),
+        "vivado": _install(vivado_run.VIVADO),
+        "arguments": vars(arguments),
+        "settings": {"passes": hls_impl.PASSES, "tighten": hls_impl.TIGHTEN},
+    }
+
+
 def _hls_clock(row):
     return row["target_clock"]
 
@@ -75,8 +127,9 @@ def _impl_start(row):
 def sweep(arguments, _rows):
     with open(arguments.space, encoding="utf-8") as f:
         axes = list(json.load(f))
-    with open(os.path.join(arguments.outdir, "run.json"), "w") as f:
-        json.dump({"axes": axes}, f, indent=2)
+    run = _read_run(arguments.outdir)
+    run["axes"] = axes
+    _write_run(arguments.outdir, run)
 
     frontend_results = hls_dse.sweep_frontend(
         arguments.hex, arguments.space, arguments.json, arguments.K
@@ -106,12 +159,18 @@ def syn(arguments, rows):
     passing = [row for row in rows if row["csim_passed"]]
     print(f"synthesizing {len(passing)} point(s) ({arguments.vivado_jobs} at once)")
     return hls_impl.synthesize(
-        arguments.outdir, passing, _hls_clock, jobs=arguments.vivado_jobs
+        arguments.outdir,
+        passing,
+        _hls_clock,
+        jobs=arguments.vivado_jobs,
+        fmax_cap_mhz=arguments.fmax_cap,
     )
 
 
-def frontier(_arguments, rows):
-    front = hls_dse.pareto_front(rows, "hls_syn_LUT", "hls_syn_throughput_mbps")
+def frontier(arguments, rows):
+    front = hls_dse.pareto_front(
+        rows, "hls_syn_LUT", "hls_syn_throughput_mbps", arguments.epsilon
+    )
     print(f"{len(front)} Pareto point(s) of {len(rows)}")
     return front
 
@@ -129,6 +188,7 @@ def impl(arguments, rows):
         _impl_start,
         jobs=arguments.vivado_jobs,
         part=arguments.part,
+        fmax_cap_mhz=arguments.fmax_cap,
     )
     for row in rows:
         print(
@@ -186,6 +246,18 @@ def main(argv=None):
         "--packets", type=int, default=300, help="csim packets per point"
     )
     parser.add_argument("--part", default="xcu280-fsvh2892-2L-e")
+    parser.add_argument(
+        "--epsilon",
+        type=float,
+        default=0.6,
+        help="frontier tolerance: a point is dominated only by one over (1+E)x its throughput",
+    )
+    parser.add_argument(
+        "--fmax-cap",
+        type=float,
+        default=hls_impl.FMAX_CAP_MHZ,
+        help="clock-network Fmax of the part (MHz); reported periods are capped at it",
+    )
     arguments = parser.parse_args(argv)
 
     first, last = STAGES.index(arguments.first), STAGES.index(arguments.last)
@@ -206,11 +278,24 @@ def main(argv=None):
             parser.error(f"not in {OUTPUTS[STAGES[first - 1]]}: {sorted(unknown)}")
         rows = [row for row in rows if row["point"] in wanted]
 
+    # a sweep starts a new run; later stages add to its record
+    run = {}
+    if first > 0:
+        run = _read_run(arguments.outdir)
+    _write_run(arguments.outdir, run)
+
     for stage in STAGES[first : last + 1]:
+        metadata = _stage_metadata(arguments)
+        start = time.monotonic()
         rows = STAGE_FUNCTIONS[stage](arguments, rows)
         path = os.path.join(arguments.outdir, OUTPUTS[stage])
         _write_csv(path, rows)
-        print(f"{stage}: {path}")
+        metadata["elapsed_s"] = round(time.monotonic() - start, 1)
+        # re-read: the sweep stage records the axes
+        run = _read_run(arguments.outdir)
+        run.setdefault("stages", {})[stage] = metadata
+        _write_run(arguments.outdir, run)
+        print(f"{stage}: {path} ({metadata['elapsed_s'] / 60:.0f} min)")
 
 
 if __name__ == "__main__":

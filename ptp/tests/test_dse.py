@@ -42,9 +42,9 @@ def test_sweep_writes_results_and_axes(tmp_path, monkeypatch):
     assert len(rows) == 2
     assert list(rows[0])[:3] == ["point", "data_width", "char_per_col"]
     assert all(row["csim_passed"] == "False" and row["interval"] == "" for row in rows)
-    assert json.loads((outdir / "run.json").read_text()) == {
-        "axes": ["data_width", "char_per_col"]
-    }
+    run = json.loads((outdir / "run.json").read_text())
+    assert run["axes"] == ["data_width", "char_per_col"]
+    assert list(run["stages"]) == ["sweep"]
     # --to defaults to the sweep
     assert not (outdir / "syn.csv").exists()
 
@@ -166,6 +166,29 @@ def test_from_impl_reads_the_front(tmp_path, monkeypatch):
     _main(tmp_path, space, "--from", "impl", "--to", "impl")
     assert {call[0] for call in hls_calls} == front
     assert len(_read_csv(outdir / "impl.csv")) == len(front)
+
+
+def test_run_json_records_each_stage(tmp_path, monkeypatch):
+    _stub_run(monkeypatch, {"point_0": (True, _report())})
+    space = _space(tmp_path, {"data_width": [64]})
+    outdir = _main(tmp_path, space)
+    _stub_export(monkeypatch, {("point_0", "syn"): (1.6, 700)})
+    _main(tmp_path, space, "--from", "syn", "--to", "frontier", "--epsilon", "0.2")
+
+    run = json.loads((outdir / "run.json").read_text())
+    assert run["axes"] == ["data_width"]
+    assert list(run["stages"]) == ["sweep", "syn", "frontier"]
+    frontier = run["stages"]["frontier"]
+    assert frontier["arguments"]["epsilon"] == 0.2
+    assert frontier["arguments"]["fmax_cap"] == 775
+    assert frontier["settings"] == {"passes": 2, "tighten": 0.92}
+    assert len(frontier["commit"]) == 40
+    assert {"started", "elapsed_s", "vitis_run", "vivado"} <= set(frontier)
+
+    # a new sweep starts a new record
+    _stub_run(monkeypatch, {})
+    _main(tmp_path, space)
+    assert list(json.loads((outdir / "run.json").read_text())["stages"]) == ["sweep"]
 
 
 def test_later_stages_keep_the_sweeps_columns(tmp_path, monkeypatch):

@@ -6,12 +6,16 @@ constraint is set per run, separately from the HLS clock a point was scheduled f
   synthesize  post-synthesis resources and timing of each HLS point (one run per point)
   implement   post-route Fmax of each HLS point and of its RTL counterpart, from two
               implementation passes: the second constrained just below the first's result
+Periods are capped at the device's clock-network limit (fmax_cap_mhz): an out-of-context run can
+close timing faster than a global clock can run. Each run's progress is printed as it finishes.
 """
 
 import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ptp import vivado_run
@@ -24,11 +28,51 @@ _CP_LABELS = {"syn": "post-synthesis", "impl": "post-implementation"}
 _VIVADO_STEPS = {"syn": "synth", "impl": "impl"}
 
 RESOURCES = ("LUT", "FF", "DSP")
-RESULT_COLUMNS = ("period", "fmax_mhz", *RESOURCES, "throughput_mbps")
+# achieved_period is Vivado's; period is capped at the clock-network limit
+RESULT_COLUMNS = (
+    "achieved_period",
+    "period",
+    "fmax_mhz",
+    *RESOURCES,
+    "throughput_mbps",
+)
 PASSES = 2
 # pass 2 is constrained this far below pass 1's achieved period: tight enough that Vivado keeps
 # optimizing, loose enough that it doesn't thrash
 TIGHTEN = 0.92
+# U280 (-2, Vccint 0.85 V): global clock buffer (BUFGCTRL) Fmax, DS923
+FMAX_CAP_MHZ = 775
+
+
+def min_period(fmax_cap_mhz):
+    return round(1000 / fmax_cap_mhz, 3)
+
+
+class _Progress:
+    """Prints a line per finished run, with the stage's elapsed time and count of finished tasks."""
+
+    def __init__(self, stage, total):
+        self.stage = stage
+        self.total = total
+        self.finished = 0
+        self.start = time.monotonic()
+        self.lock = threading.Lock()
+
+    def report(self, message, task_done=False):
+        with self.lock:
+            if task_done:
+                self.finished += 1
+            minutes = (time.monotonic() - self.start) / 60
+            print(
+                f"[{self.stage} {self.finished}/{self.total}, {minutes:.0f} min] {message}",
+                flush=True,
+            )
+
+
+def _describe(result):
+    if not result:
+        return "failed"
+    return f"{result['period']} ns, {result['resources'].get('LUT')} LUT"
 
 
 def export_tcl(flow, constraint):
@@ -131,36 +175,53 @@ def _rtl_run(hex_path, json_path, rtl_dir, settings, flow, constraint, part):
     return {"period": stats["estimated_clock"], "resources": stats["resources"]}
 
 
-def _passes(run_pass, start):
-    """[(constraint, result)]: pass 1 at start, each later pass TIGHTEN below the last result."""
+def _passes(run_pass, start, floor, label, progress):
+    """
+    [(constraint, result)]: pass 1 at start, each later pass TIGHTEN below the last result. No
+    constraint goes below floor, and passes stop once one reaches it.
+    """
     passes = []
-    constraint = start
+    constraint = max(start, floor)
     for number in range(1, PASSES + 1):
         result = run_pass(constraint, number)
         passes.append((constraint, result))
-        if not result:
+        progress.report(
+            f"{label} pass {number} at {constraint} ns: {_describe(result)}"
+        )
+        if not result or result["period"] <= floor:
             break
-        constraint = round(TIGHTEN * result["period"], 3)
+        next_constraint = max(round(TIGHTEN * result["period"], 3), floor)
+        # Vivado is deterministic: the same constraint gives the same result
+        if next_constraint == constraint:
+            break
+        constraint = next_constraint
     return passes
 
 
-def _hls_passes(point_dir, start):
-    return _passes(
+def _hls_passes(point_dir, start, floor, progress):
+    passes = _passes(
         lambda constraint, number: _hls_export(
             point_dir, "impl", constraint, f"impl_pass{number}"
         ),
         start,
+        floor,
+        os.path.basename(point_dir),
+        progress,
     )
+    progress.report(f"{os.path.basename(point_dir)} done", task_done=True)
+    return passes
 
 
-def _rtl_passes(hex_path, json_path, rtl_dir, settings, start, part):
+def _rtl_passes(hex_path, json_path, rtl_dir, settings, start, part, floor, progress):
+    label = os.path.basename(rtl_dir)
     # the RTL has no post-synthesis period of its own yet, so it gets one first
     synthesis = _rtl_run(
         hex_path, json_path, os.path.join(rtl_dir, "syn"), settings, "syn", start, part
     )
+    progress.report(f"{label} synthesis at {start} ns: {_describe(synthesis)}")
     if synthesis:
         start = synthesis["period"]
-    return _passes(
+    passes = _passes(
         lambda constraint, number: _rtl_run(
             hex_path,
             json_path,
@@ -171,21 +232,27 @@ def _rtl_passes(hex_path, json_path, rtl_dir, settings, start, part):
             part,
         ),
         start,
+        floor,
+        label,
+        progress,
     )
+    progress.report(f"{label} done", task_done=True)
+    return passes
 
 
-def _result_columns(prefix, result, bits_per_cycle):
+def _result_columns(prefix, result, bits_per_cycle, floor):
     if not result:
         return {}
-    period = result["period"]
+    period = max(result["period"], floor)
     return {
+        f"{prefix}_achieved_period": result["period"],
         f"{prefix}_period": period,
         f"{prefix}_fmax_mhz": round(1000 / period, 1),
         f"{prefix}_throughput_mbps": round(bits_per_cycle * 1000 / period, 1),
     } | {f"{prefix}_{name}": result["resources"].get(name) for name in RESOURCES}
 
 
-def _pass_columns(prefix, passes, bits_per_cycle):
+def _pass_columns(prefix, passes, bits_per_cycle, floor):
     """Each pass's constraint and period, then the best pass's results."""
     columns = {}
     for number, (constraint, result) in enumerate(passes, 1):
@@ -193,7 +260,7 @@ def _pass_columns(prefix, passes, bits_per_cycle):
         columns[f"{prefix}_pass{number}_period"] = result and result["period"]
     results = [result for _constraint, result in passes if result]
     best = min(results, key=lambda result: result["period"], default=None)
-    return columns | _result_columns(prefix, best, bits_per_cycle)
+    return columns | _result_columns(prefix, best, bits_per_cycle, floor)
 
 
 SYN_COLUMNS = ("hls_syn_constraint",) + tuple(
@@ -213,19 +280,26 @@ IMPL_COLUMNS = tuple(
 ) + ("rtl_impl_point",)
 
 
-def synthesize(outdir, rows, constraint_of, jobs=4):
+def synthesize(outdir, rows, constraint_of, jobs=4, fmax_cap_mhz=FMAX_CAP_MHZ):
     """Rows with SYN_COLUMNS added: post-synthesis results of each HLS point at constraint_of(row)."""
+    floor = min_period(fmax_cap_mhz)
+    progress = _Progress("syn", len(rows))
 
     def synthesize_row(row):
         constraint = constraint_of(row)
         result = _hls_export(
             os.path.join(outdir, row["point"]), "syn", constraint, "syn"
         )
+        progress.report(
+            f"{row['point']} at {constraint} ns: {_describe(result)}", task_done=True
+        )
         return (
             dict(row)
             | dict.fromkeys(SYN_COLUMNS)
             | {"hls_syn_constraint": constraint}
-            | _result_columns("hls_syn", result, row["flit_bits"] / row["interval"])
+            | _result_columns(
+                "hls_syn", result, row["flit_bits"] / row["interval"], floor
+            )
         )
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
@@ -233,7 +307,14 @@ def synthesize(outdir, rows, constraint_of, jobs=4):
 
 
 def implement(
-    hex_path, json_path, outdir, rows, start_of, jobs=4, part="xcu280-fsvh2892-2L-e"
+    hex_path,
+    json_path,
+    outdir,
+    rows,
+    start_of,
+    jobs=4,
+    part="xcu280-fsvh2892-2L-e",
+    fmax_cap_mhz=FMAX_CAP_MHZ,
 ):
     """
     Rows with IMPL_COLUMNS added: post-route results of each HLS point and of the RTL backend at
@@ -245,11 +326,17 @@ def implement(
     for row in rows:
         rtl_starts.setdefault(_rtl_settings(row), start_of(row))
     rtl_names = {settings: f"rtl_{index}" for index, settings in enumerate(rtl_starts)}
+    floor = min_period(fmax_cap_mhz)
+    progress = _Progress("impl", len(rows) + len(rtl_starts))
 
     with ThreadPoolExecutor(max_workers=jobs) as executor:
         hls_futures = [
             executor.submit(
-                _hls_passes, os.path.join(outdir, row["point"]), start_of(row)
+                _hls_passes,
+                os.path.join(outdir, row["point"]),
+                start_of(row),
+                floor,
+                progress,
             )
             for row in rows
         ]
@@ -262,6 +349,8 @@ def implement(
                 settings,
                 start,
                 part,
+                floor,
+                progress,
             )
             for settings, start in rtl_starts.items()
         }
@@ -270,11 +359,14 @@ def implement(
             settings = _rtl_settings(row)
             result = dict(row) | dict.fromkeys(IMPL_COLUMNS)
             result |= _pass_columns(
-                "hls_impl", hls_future.result(), row["flit_bits"] / row["interval"]
+                "hls_impl",
+                hls_future.result(),
+                row["flit_bits"] / row["interval"],
+                floor,
             )
             # the RTL parser takes one flit per cycle
             result |= _pass_columns(
-                "rtl_impl", rtl_futures[settings].result(), row["flit_bits"]
+                "rtl_impl", rtl_futures[settings].result(), row["flit_bits"], floor
             )
             result["rtl_impl_point"] = rtl_names[settings]
             results.append(result)
