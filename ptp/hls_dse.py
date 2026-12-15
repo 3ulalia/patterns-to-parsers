@@ -152,7 +152,9 @@ def sweep_backend(
         return list(executor.map(run_point, range(len(pruned_designs)), pruned_designs))
 
 
-def pareto_front(rows, lut_column="LUT", throughput_column="throughput_mbps"):
+def pareto_front(
+    rows, lut_column="LUT", throughput_column="throughput_mbps", thrpt_epsilon=0.6
+):
     """Rows not dominated in (fewer LUTs, more throughput); rows missing either are left out."""
     pareto_pairs = [
         (res[lut_column], res[throughput_column])
@@ -166,7 +168,9 @@ def pareto_front(rows, lut_column="LUT", throughput_column="throughput_mbps"):
         if (
             i[0] <= point[0] and i[1] >= point[1]
         )  # that are at least as good in both dims
-        and (i[0] < point[0] or i[1] > point[1])  # and strictly better in one
+        and (
+            i[0] < point[0] or (i[1] * (1.0 + thrpt_epsilon)) > point[1]
+        )  # and strictly better in one
     }
 
     dominates = lambda pairs, point: {
@@ -175,7 +179,9 @@ def pareto_front(rows, lut_column="LUT", throughput_column="throughput_mbps"):
         if (
             i[0] >= point[0] and i[1] <= point[1]
         )  # that are at least as good in both dims
-        and (i[0] > point[0] or i[1] < point[1])  # and strictly worse in one
+        and (
+            i[0] > point[0] or i[1] < (point[1] * (1.0 + thrpt_epsilon))
+        )  # and strictly worse in one
     }
 
     skyline = set()
