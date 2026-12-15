@@ -28,12 +28,14 @@ def _space(tmp_path, space):
     return str(path)
 
 
-def _report(lut, estimated_clock, interval=1):
+def _report(lut, estimated_clock, interval=1, target_clock=None):
+    if target_clock is None:
+        target_clock = estimated_clock
     return {
         "interval": interval,
         "latency_min": 3,
         "latency_max": 3,
-        "target_clock": 10.0,
+        "target_clock": target_clock,
         "estimated_clock": estimated_clock,
         "resources": {"LUT": lut, "FF": 400, "BRAM_18K": 0, "URAM": 0, "DSP": 0},
     }
@@ -243,3 +245,150 @@ def test_cli_prune_limits_points(tmp_path, monkeypatch):
         "point_1",
         "results.csv",
     ]
+
+
+def test_throughput_uses_target_when_estimate_beats_it(tmp_path, monkeypatch):
+    # synthesized for 5 ns; csynth's 2 ns estimate isn't credited
+    _stub_run(monkeypatch, {"point_0": (True, _report(900, 2.0, target_clock=5.0))})
+    space = _space(tmp_path, {"data_width": [64]})
+    (row,) = hls_dse.sweep_backend(
+        HEX, space, str(tmp_path / "dse"), {(64, None): 1}, JSON, packets=20
+    )
+    assert row["throughput_mbps"] == 12800.0
+
+
+# ----- implementation stage
+
+
+def _row(point, clock, ii, lut, throughput, data_width=64):
+    return {
+        "point": point,
+        "data_width": data_width,
+        "clock": clock,
+        "ii": ii,
+        "LUT": lut,
+        "throughput_mbps": throughput,
+        "target_clock": clock,
+        "estimated_clock": clock,
+    }
+
+
+def test_best_clock_per_design():
+    rows = [
+        _row("point_0", 5.0, 1, 100, 12800.0),
+        _row("point_1", 2.5, 1, 150, 25600.0),  # same design, faster clock: kept
+        _row("point_2", 4.0, 1, 120, 16000.0),
+        _row("point_3", 2.5, 2, 90, 12800.0),  # different ii: its own design
+    ]
+    chosen = hls_dse.best_clock_per_design(rows, ["data_width", "clock", "ii"])
+    assert sorted(row["point"] for row in chosen) == ["point_1", "point_3"]
+
+
+EXPORT_REPORT = """\
+#=== Post-Implementation Resource usage ===
+SLICE:          120
+LUT:            512
+FF:             640
+DSP:              0
+BRAM:             0
+URAM:             0
+SRL:              4
+
+#=== Final timing ===
+CP required:                     2.500
+CP achieved post-synthesis:      1.700
+CP achieved post-implementation: 2.010
+Timing met
+"""
+
+
+def _write_export_report(point_dir, text=EXPORT_REPORT):
+    report_dir = point_dir / "hls_proj" / "sol" / "impl" / "report" / "verilog"
+    report_dir.mkdir(parents=True)
+    (report_dir / "parser_top_export.rpt").write_text(text)
+
+
+def test_parse_export_report(tmp_path):
+    assert hls_dse.parse_export_report(str(tmp_path)) is None
+    _write_export_report(tmp_path)
+    assert hls_dse.parse_export_report(str(tmp_path)) == {
+        "period": 2.01,
+        "resources": {"LUT": 512, "FF": 640, "DSP": 0},
+    }
+
+
+def test_parse_export_report_without_implementation_timing(tmp_path):
+    _write_export_report(tmp_path, EXPORT_REPORT.replace("post-implementation", "x"))
+    assert hls_dse.parse_export_report(str(tmp_path)) is None
+
+
+def _stub_impl(monkeypatch, hls_periods, rtl_period=2.5):
+    """hls_periods: point name -> post-route period (None = failed); RTL always runs."""
+    hls_calls, rtl_calls = [], []
+
+    def fake_hls_impl(point_dir):
+        hls_calls.append(os.path.basename(point_dir))
+        period = hls_periods.get(os.path.basename(point_dir))
+        if period is None:
+            return None
+        return {"period": period, "resources": {"LUT": 500, "FF": 600, "DSP": 0}}
+
+    def fake_vivado_run(outdir, step="synth"):
+        rtl_calls.append((os.path.basename(outdir), step))
+        stats = {
+            "estimated_clock": rtl_period,
+            "resources": {"LUT": 300, "FF": 700, "DSP": 0},
+        }
+        return True, 1.0, "fake vivado log\n", stats
+
+    monkeypatch.setattr(hls_dse, "_hls_impl", fake_hls_impl)
+    monkeypatch.setattr(hls_dse.vivado_run, "run", fake_vivado_run)
+    return hls_calls, rtl_calls
+
+
+def test_cli_impl(tmp_path, monkeypatch):
+    # point_1 is point_0's design at a faster clock; point_2 and point_3 differ only in ii,
+    # so they share one RTL run
+    _stub_run(
+        monkeypatch,
+        {
+            "point_0": (True, _report(100, 5.0)),
+            "point_1": (True, _report(150, 2.5)),
+            "point_2": (True, _report(90, 5.0, interval=2)),
+            "point_3": (True, _report(95, 2.5, interval=2)),
+        },
+    )
+    hls_calls, rtl_calls = _stub_impl(monkeypatch, {"point_1": 2.0, "point_3": None})
+    space = _space(tmp_path, {"data_width": [64], "clock": [5.0, 2.5], "ii": [1, 2]})
+    outdir = _main(tmp_path, space, "--impl")
+
+    assert sorted(hls_calls) == ["point_1", "point_3"]
+    assert rtl_calls == [("rtl_0", "impl")]
+    assert (outdir / "rtl_0" / "vivado.xdc").read_text().count("-period 2.5 ") == 1
+
+    rows = {row["point"]: row for row in _read_csv(outdir / "impl.csv")}
+    assert sorted(rows) == ["point_1", "point_3"]
+    # csynth's 25600 Mbps at 2.5 ns, rescaled to the 2.0 ns post-route period
+    assert rows["point_1"]["hls_throughput_mbps"] == "32000.0"
+    assert rows["point_1"]["hls_fmax_mhz"] == "500.0"
+    assert rows["point_1"]["hls_LUT"] == "500"
+    assert rows["point_3"]["hls_period"] == ""
+    for row in rows.values():
+        assert row["rtl_point"] == "rtl_0"
+        assert row["rtl_LUT"] == "300"
+        assert row["rtl_throughput_mbps"] == "25600.0"
+
+
+def test_cli_impl_only_reuses_results(tmp_path, monkeypatch):
+    _stub_run(monkeypatch, {"point_0": (True, _report(100, 2.5))})
+    space = _space(tmp_path, {"data_width": [64]})
+    outdir = _main(tmp_path, space)
+
+    sweep_calls = _stub_run(monkeypatch, {})
+    hls_calls, _rtl_calls = _stub_impl(monkeypatch, {"point_0": 2.0})
+    _main(tmp_path, space, "--impl-only")
+    assert sweep_calls == []
+    assert hls_calls == ["point_0"]
+    (row,) = _read_csv(outdir / "impl.csv")
+    assert row["hls_throughput_mbps"] == "32000.0"
+    assert len(_read_csv(outdir / "results.csv")) == 1
