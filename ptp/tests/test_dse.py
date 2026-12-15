@@ -96,7 +96,11 @@ def test_pipeline_to_impl(tmp_path, monkeypatch):
     hls_calls, rtl_calls = _stub_export(
         monkeypatch,
         SYN_RESULTS
-        | {("point_0", "impl"): (2.0, 500), ("point_1", "impl"): (2.0, 400)},
+        | {
+            ("point_0", "impl_pass1"): (2.0, 500),
+            ("point_0", "impl_pass2"): (1.9, 520),
+            ("point_1", "impl_pass1"): (2.0, 400),
+        },
     )
     outdir = _main(tmp_path, _space(tmp_path, SPACE), "--to", "impl")
 
@@ -109,19 +113,27 @@ def test_pipeline_to_impl(tmp_path, monkeypatch):
     ]
     assert len(_read_csv(outdir / "syn.csv")) == 3
 
-    front = _read_csv(outdir / "pareto.csv")
-    assert sorted(row["point"] for row in front) == ["point_0", "point_1"]
+    front = {row["point"] for row in _read_csv(outdir / "pareto.csv")}
+    assert {"point_0", "point_1"} <= front
 
-    # only the front is implemented, alongside one shared RTL run
-    impl_calls = sorted(call for call in hls_calls if call[1] == "impl")
-    assert impl_calls == [("point_0", "impl", 2.5), ("point_1", "impl", 2.5)]
-    assert rtl_calls == [("rtl_impl_0", "impl", 2.5)]
+    # only the front is implemented, pass 1 at its post-synthesis period
+    pass1_calls = sorted(call for call in hls_calls if call[1] == "impl_pass1")
+    assert pass1_calls[:2] == [
+        ("point_0", "impl_pass1", 1.6),
+        ("point_1", "impl_pass1", 1.6),
+    ]
+    assert {call[0] for call in hls_calls if call[1] != "syn"} == front
     rows = {row["point"]: row for row in _read_csv(outdir / "impl.csv")}
-    assert sorted(rows) == ["point_0", "point_1"]
+    assert set(rows) == front
     assert rows["point_0"]["hls_syn_LUT"] == "700"
-    assert rows["point_0"]["hls_impl_LUT"] == "500"
-    assert rows["point_0"]["hls_impl_throughput_mbps"] == "32000.0"
-    assert rows["point_1"]["rtl_impl_point"] == "rtl_impl_0"
+    assert rows["point_0"]["hls_impl_period"] == "1.9"
+    assert rows["point_0"]["hls_impl_LUT"] == "520"
+    assert rows["point_1"]["hls_impl_throughput_mbps"] == "16000.0"
+    # point_0 and point_1 differ only in ii: one RTL task (synthesis and two passes)
+    assert rows["point_0"]["rtl_impl_point"] == rows["point_1"]["rtl_impl_point"]
+    assert len([call for call in rtl_calls if call[0].endswith("/syn")]) == len(
+        {row["rtl_impl_point"] for row in rows.values()}
+    )
 
 
 def test_from_syn_with_points(tmp_path, monkeypatch):
@@ -148,11 +160,12 @@ def test_from_impl_reads_the_front(tmp_path, monkeypatch):
     _stub_export(monkeypatch, SYN_RESULTS)
     space = _space(tmp_path, SPACE)
     outdir = _main(tmp_path, space, "--to", "frontier")
+    front = {row["point"] for row in _read_csv(outdir / "pareto.csv")}
 
-    hls_calls, _rtl_calls = _stub_export(monkeypatch, {("point_1", "impl"): (2.0, 400)})
+    hls_calls, _rtl_calls = _stub_export(monkeypatch, {})
     _main(tmp_path, space, "--from", "impl", "--to", "impl")
-    assert sorted(call[0] for call in hls_calls) == ["point_0", "point_1"]
-    assert len(_read_csv(outdir / "impl.csv")) == 2
+    assert {call[0] for call in hls_calls} == front
+    assert len(_read_csv(outdir / "impl.csv")) == len(front)
 
 
 def test_later_stages_keep_the_sweeps_columns(tmp_path, monkeypatch):

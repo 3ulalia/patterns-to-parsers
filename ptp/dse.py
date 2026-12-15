@@ -5,9 +5,9 @@ DSE driver. Stages, each reading the previous stage's CSV and writing its own in
   sweep     hls_dse: ptp_est pruning, then csim + csynth per point  -> results.csv (+ run.json)
   syn       hls_impl: out-of-context Vivado synthesis of every csim-passing point  -> syn.csv
   frontier  Pareto front of post-synthesis LUTs vs throughput  -> pareto.csv
-  impl      hls_impl: out-of-context implementation of the front, and its RTL counterpart
-            -> impl.csv
-Vivado runs are constrained at each point's HLS clock for now.
+  impl      hls_impl: Fmax of the front and its RTL counterparts, the better of two
+            implementation passes (pass 1 at the post-synthesis period)  -> impl.csv
+Synthesis is constrained at each point's HLS clock.
 
 python3 -m ptp.dse <pir> [json] --space space.json -o dse_out [--from STAGE] [--to STAGE]
                    [--points p1,p2,...] [--prune K] [--jobs N] [--vivado-jobs N]
@@ -65,6 +65,13 @@ def _hls_clock(row):
     return row["target_clock"]
 
 
+def _impl_start(row):
+    # post-synthesis periods run optimistic, so pass 1 starts tight; the HLS clock if it failed
+    if row["hls_syn_period"]:
+        return row["hls_syn_period"]
+    return row["target_clock"]
+
+
 def sweep(arguments, _rows):
     with open(arguments.space, encoding="utf-8") as f:
         axes = list(json.load(f))
@@ -98,16 +105,8 @@ def sweep(arguments, _rows):
 def syn(arguments, rows):
     passing = [row for row in rows if row["csim_passed"]]
     print(f"synthesizing {len(passing)} point(s) ({arguments.vivado_jobs} at once)")
-    return hls_impl.run_stage(
-        arguments.hex,
-        arguments.json,
-        arguments.outdir,
-        passing,
-        "syn",
-        _hls_clock,
-        with_rtl=False,
-        jobs=arguments.vivado_jobs,
-        part=arguments.part,
+    return hls_impl.synthesize(
+        arguments.outdir, passing, _hls_clock, jobs=arguments.vivado_jobs
     )
 
 
@@ -122,14 +121,12 @@ def impl(arguments, rows):
         f"implementing {len(rows)} point(s) and their RTL counterparts "
         f"({arguments.vivado_jobs} at once)"
     )
-    rows = hls_impl.run_stage(
+    rows = hls_impl.implement(
         arguments.hex,
         arguments.json,
         arguments.outdir,
         rows,
-        "impl",
-        _hls_clock,
-        with_rtl=True,
+        _impl_start,
         jobs=arguments.vivado_jobs,
         part=arguments.part,
     )

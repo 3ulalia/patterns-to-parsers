@@ -2,15 +2,13 @@
 AI-generated (Claude, Anthropic); review before relying on it.
 
 Tests for ptp.hls_impl without Vitis or Vivado: the export tcl, export-report parsing per flow,
-per-flow report/log files, and run_stage with and without the RTL counterpart. The HLS export
+per-run report/log files, synthesize, and implement's two passes for HLS and RTL. The HLS export
 and vivado_run.run are replaced by stubs.
 """
 
 import os
 import re
 import types
-
-import pytest
 
 from ptp import hls_impl
 from ptp.tests.test_hls_dse import HEX, JSON
@@ -84,50 +82,56 @@ def _fake_vitis(monkeypatch, report_text):
     return calls
 
 
-def test_hls_export_keeps_files_per_flow(tmp_path, monkeypatch):
+def test_hls_export_keeps_files_per_run(tmp_path, monkeypatch):
     calls = _fake_vitis(monkeypatch, EXPORT_REPORT)
-    assert hls_impl._hls_export(str(tmp_path), "syn", 2.0)["period"] == 1.7
-    assert hls_impl._hls_export(str(tmp_path), "impl", 2.5)["period"] == 2.01
-    assert [call[0] for call in calls] == ["syn.tcl", "impl.tcl"]
+    assert hls_impl._hls_export(str(tmp_path), "syn", 2.0, "syn")["period"] == 1.7
+    assert (
+        hls_impl._hls_export(str(tmp_path), "impl", 2.5, "impl_pass1")["period"] == 2.01
+    )
+    assert [call[0] for call in calls] == ["syn.tcl", "impl_pass1.tcl"]
     assert "-vivado_clock 2.0" in (tmp_path / "syn.tcl").read_text()
-    assert "-vivado_clock 2.5" in (tmp_path / "impl.tcl").read_text()
-    for flow in ("syn", "impl"):
-        assert (tmp_path / f"{flow}.log").read_text() == "fake vitis\n"
-        assert (tmp_path / f"{flow}.rpt").read_text() == EXPORT_REPORT
+    assert "-flow impl" in (tmp_path / "impl_pass1.tcl").read_text()
+    for name in ("syn", "impl_pass1"):
+        assert (tmp_path / f"{name}.log").read_text() == "fake vitis\n"
+        assert (tmp_path / f"{name}.rpt").read_text() == EXPORT_REPORT
 
 
 def test_hls_export_ignores_a_stale_report(tmp_path, monkeypatch):
-    # an earlier flow's report is still there, and this run writes none
+    # an earlier run's report is still there, and this run writes none
     live_report = hls_impl._live_report(str(tmp_path))
     os.makedirs(os.path.dirname(live_report))
     with open(live_report, "w") as f:
         f.write(EXPORT_REPORT)
     _fake_vitis(monkeypatch, None)
-    assert hls_impl._hls_export(str(tmp_path), "syn", 2.0) is None
+    assert hls_impl._hls_export(str(tmp_path), "syn", 2.0, "syn") is None
     assert not (tmp_path / "syn.rpt").exists()
 
 
-def _stub_export(monkeypatch, hls_results, rtl_period=2.5):
+def _stub_export(monkeypatch, hls_results, rtl_periods=None):
     """
-    hls_results: (point, flow) -> (period, LUTs); unlisted runs fail. RTL always succeeds.
-    Returns the HLS calls (point, flow, constraint) and RTL calls (directory, step, xdc period).
+    hls_results: (point, run name) -> (period, LUTs), run names being "syn", "impl_pass1" and
+    "impl_pass2"; unlisted runs fail. rtl_periods: "rtl_N/<syn|pass1|pass2>" -> period, default
+    2.5 (RTL runs always succeed). Returns the HLS calls (point, run name, constraint) and the
+    RTL calls (run directory, step, xdc period).
     """
+    rtl_periods = rtl_periods or {}
     hls_calls, rtl_calls = [], []
 
-    def fake_hls_export(point_dir, flow, constraint):
+    def fake_hls_export(point_dir, flow, constraint, name):
         point = os.path.basename(point_dir)
-        hls_calls.append((point, flow, constraint))
-        if (point, flow) not in hls_results:
+        hls_calls.append((point, name, constraint))
+        if (point, name) not in hls_results:
             return None
-        period, luts = hls_results[point, flow]
+        period, luts = hls_results[point, name]
         return {"period": period, "resources": {"LUT": luts, "FF": 600, "DSP": 0}}
 
     def fake_vivado_run(outdir, step="synth"):
         with open(os.path.join(outdir, "vivado.xdc")) as f:
             xdc_period = float(re.search(r"-period (\S+)", f.read()).group(1))
-        rtl_calls.append((os.path.basename(outdir), step, xdc_period))
+        run = "/".join(outdir.split(os.sep)[-2:])
+        rtl_calls.append((run, step, xdc_period))
         stats = {
-            "estimated_clock": rtl_period,
+            "estimated_clock": rtl_periods.get(run, 2.5),
             "resources": {"LUT": 300, "FF": 700, "DSP": 0},
         }
         return True, 1.0, "fake vivado log\n", stats
@@ -137,7 +141,7 @@ def _stub_export(monkeypatch, hls_results, rtl_period=2.5):
     return hls_calls, rtl_calls
 
 
-def _passing_row(point, ii=1, clock=2.5, data_width=64):
+def _passing_row(point, ii=1, clock=2.5, data_width=64, syn_period=None):
     return {
         "point": point,
         "data_width": data_width,
@@ -146,25 +150,18 @@ def _passing_row(point, ii=1, clock=2.5, data_width=64):
         "flit_bits": data_width,
         "interval": ii,
         "target_clock": clock,
+        "hls_syn_period": syn_period,
     }
 
 
-def test_run_stage_syn_without_rtl(tmp_path, monkeypatch):
+def test_synthesize(tmp_path, monkeypatch):
     hls_calls, rtl_calls = _stub_export(monkeypatch, {("point_0", "syn"): (1.6, 700)})
     rows = [_passing_row("point_0"), _passing_row("point_1", clock=5.0)]
-    results = hls_impl.run_stage(
-        HEX,
-        JSON,
-        str(tmp_path),
-        rows,
-        "syn",
-        lambda row: row["target_clock"],
-        with_rtl=False,
-    )
+    results = hls_impl.synthesize(str(tmp_path), rows, lambda row: row["target_clock"])
     assert sorted(hls_calls) == [("point_0", "syn", 2.5), ("point_1", "syn", 5.0)]
     assert rtl_calls == []
     point_0, point_1 = results
-    assert set(point_0) == set(rows[0]) | set(hls_impl.stage_columns("syn", False))
+    assert set(point_0) == set(rows[0]) | set(hls_impl.SYN_COLUMNS)
     assert point_0["hls_syn_constraint"] == 2.5
     assert point_0["hls_syn_period"] == 1.6
     assert point_0["hls_syn_LUT"] == 700
@@ -174,60 +171,80 @@ def test_run_stage_syn_without_rtl(tmp_path, monkeypatch):
     assert point_1["hls_syn_period"] is None
 
 
-def test_run_stage_impl_shares_rtl_runs(tmp_path, monkeypatch):
-    hls_calls, rtl_calls = _stub_export(
-        monkeypatch,
-        {("point_0", "impl"): (2.0, 500), ("point_1", "impl"): (2.0, 400)},
-    )
-    rows = [
-        _passing_row("point_0"),
-        _passing_row("point_1", ii=2, clock=5.0),  # HLS-only differences: same RTL run
-        _passing_row("point_2", data_width=128),  # HLS export fails
-    ]
+def _implement(tmp_path, rows):
     for row in rows:
         (tmp_path / row["point"]).mkdir()
-    # constrained independently of each point's HLS clock
-    results = hls_impl.run_stage(
-        HEX, JSON, str(tmp_path), rows, "impl", lambda row: 2.0, jobs=2
+    return hls_impl.implement(
+        HEX, JSON, str(tmp_path), rows, lambda row: row["hls_syn_period"], jobs=2
     )
 
-    assert [row["point"] for row in results] == ["point_0", "point_1", "point_2"]
+
+def test_implement_two_hls_passes(tmp_path, monkeypatch):
+    hls_calls, _rtl_calls = _stub_export(
+        monkeypatch,
+        {
+            ("point_0", "impl_pass1"): (2.0, 500),
+            ("point_0", "impl_pass2"): (1.9, 520),  # better: reported
+            ("point_1", "impl_pass1"): (2.0, 500),  # better: reported
+            ("point_1", "impl_pass2"): (2.1, 480),
+        },
+    )
+    rows = [
+        _passing_row("point_0", syn_period=1.6),
+        _passing_row("point_1", syn_period=1.5),
+        _passing_row("point_2", syn_period=1.4),  # pass 1 fails: no pass 2
+    ]
+    point_0, point_1, point_2 = _implement(tmp_path, rows)
+
+    # pass 1 at the post-synthesis period, pass 2 at TIGHTEN x pass 1's result
     assert sorted(hls_calls) == [
-        ("point_0", "impl", 2.0),
-        ("point_1", "impl", 2.0),
-        ("point_2", "impl", 2.0),
+        ("point_0", "impl_pass1", 1.6),
+        ("point_0", "impl_pass2", 1.84),
+        ("point_1", "impl_pass1", 1.5),
+        ("point_1", "impl_pass2", 1.84),
+        ("point_2", "impl_pass1", 1.4),
     ]
-    assert sorted(rtl_calls) == [
-        ("rtl_impl_0", "impl", 2.0),
-        ("rtl_impl_1", "impl", 2.0),
-    ]
-
-    point_0, point_1, point_2 = results
-    # 64 bits / interval at the 2.0 ns post-route period
-    assert point_0["hls_impl_throughput_mbps"] == 32000.0
-    assert point_0["hls_impl_fmax_mhz"] == 500.0
-    assert point_0["hls_impl_LUT"] == 500
-    assert point_1["hls_impl_throughput_mbps"] == 16000.0
-    assert point_2["hls_impl_period"] is None and point_2["hls_impl_LUT"] is None
-    assert point_0["rtl_impl_point"] == point_1["rtl_impl_point"] == "rtl_impl_0"
-    assert point_2["rtl_impl_point"] == "rtl_impl_1"
-    assert point_0["rtl_impl_LUT"] == 300
-    assert point_0["rtl_impl_throughput_mbps"] == 25600.0
-    assert point_2["rtl_impl_throughput_mbps"] == 51200.0
+    assert point_0["hls_impl_pass1_period"] == 2.0
+    assert point_0["hls_impl_pass2_constraint"] == 1.84
+    assert point_0["hls_impl_period"] == 1.9
+    assert point_0["hls_impl_LUT"] == 520
+    assert point_1["hls_impl_period"] == 2.0
+    assert point_1["hls_impl_LUT"] == 500
+    assert point_1["hls_impl_throughput_mbps"] == 32000.0
+    assert point_2["hls_impl_pass1_constraint"] == 1.4
+    assert point_2["hls_impl_pass1_period"] is None
+    assert point_2["hls_impl_pass2_constraint"] is None
+    assert point_2["hls_impl_period"] is None
+    assert set(point_2) == set(rows[2]) | set(hls_impl.IMPL_COLUMNS)
 
 
-def test_run_stage_separates_rtl_runs_by_constraint(tmp_path, monkeypatch):
-    _hls_calls, rtl_calls = _stub_export(monkeypatch, {})
-    rows = [_passing_row("point_0"), _passing_row("point_1", clock=5.0)]
-    hls_impl.run_stage(
-        HEX, JSON, str(tmp_path), rows, "syn", lambda row: row["target_clock"]
+def test_implement_rtl_synthesis_then_two_passes(tmp_path, monkeypatch):
+    _hls_calls, rtl_calls = _stub_export(
+        monkeypatch,
+        {},
+        {"rtl_0/syn": 1.5, "rtl_0/pass1": 2.0, "rtl_0/pass2": 2.1, "rtl_1/syn": 1.0},
     )
-    assert sorted(rtl_calls) == [
-        ("rtl_syn_0", "synth", 2.5),
-        ("rtl_syn_1", "synth", 5.0),
+    rows = [
+        _passing_row("point_0", syn_period=1.6),
+        # HLS-only differences (ii, HLS clock): shares point_0's RTL task
+        _passing_row("point_1", ii=2, clock=5.0, syn_period=1.7),
+        _passing_row("point_2", data_width=128, syn_period=1.8),
     ]
+    point_0, point_1, point_2 = _implement(tmp_path, rows)
 
-
-def test_run_stage_rejects_unknown_flow(tmp_path):
-    with pytest.raises(ValueError, match="route"):
-        hls_impl.run_stage(HEX, JSON, str(tmp_path), [], "route", lambda row: 2.0)
+    # synthesis at the first sharing row's start, then passes from the RTL's own period
+    assert sorted(rtl_calls) == [
+        ("rtl_0/pass1", "impl", 1.5),
+        ("rtl_0/pass2", "impl", 1.84),
+        ("rtl_0/syn", "synth", 1.6),
+        ("rtl_1/pass1", "impl", 1.0),
+        ("rtl_1/pass2", "impl", 2.3),
+        ("rtl_1/syn", "synth", 1.8),
+    ]
+    assert point_0["rtl_impl_point"] == point_1["rtl_impl_point"] == "rtl_0"
+    assert point_2["rtl_impl_point"] == "rtl_1"
+    assert point_0["rtl_impl_period"] == point_1["rtl_impl_period"] == 2.0
+    assert point_0["rtl_impl_LUT"] == 300
+    # the RTL takes a flit per cycle, whatever the HLS point's interval
+    assert point_1["rtl_impl_throughput_mbps"] == 32000.0
+    assert point_2["rtl_impl_throughput_mbps"] == 51200.0
