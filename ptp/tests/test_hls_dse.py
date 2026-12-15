@@ -2,11 +2,10 @@
 AI-generated (Claude, Anthropic); review before relying on it.
 
 Tests for ptp.hls_dse without Vitis: the space expansion, ptp_est pruning of the front-end axes,
-the backend sweep's validation, per-point projects and HLS options, and the results / Pareto CSVs.
-hls_run.run is replaced by a stub that returns canned csim/csynth outcomes per point.
+the backend sweep's validation, per-point projects and HLS options, and the Pareto front.
+hls_run.run is replaced by a stub with canned csim/csynth outcomes per point.
 """
 
-import csv
 import json
 import os
 
@@ -28,16 +27,15 @@ def _space(tmp_path, space):
     return str(path)
 
 
-def _report(lut, estimated_clock, interval=1, target_clock=None):
-    if target_clock is None:
-        target_clock = estimated_clock
+def _report(target_clock=2.5, interval=1):
+    # csynth's resource and clock estimates are deliberately ignored by hls_dse
     return {
         "interval": interval,
         "latency_min": 3,
         "latency_max": 3,
         "target_clock": target_clock,
-        "estimated_clock": estimated_clock,
-        "resources": {"LUT": lut, "FF": 400, "BRAM_18K": 0, "URAM": 0, "DSP": 0},
+        "estimated_clock": 1.0,
+        "resources": {"LUT": 99999, "FF": 400, "BRAM_18K": 0, "URAM": 0, "DSP": 0},
     }
 
 
@@ -52,20 +50,6 @@ def _stub_run(monkeypatch, outcomes):
 
     monkeypatch.setattr(hls_dse, "run", fake_run)
     return calls
-
-
-def _read_csv(path):
-    with open(path, newline="") as f:
-        return list(csv.DictReader(f))
-
-
-def _main(tmp_path, space_path, *extra):
-    outdir = tmp_path / "dse"
-    hls_dse.main(
-        [HEX, JSON, "--space", space_path, "-o", str(outdir), "--packets", "20"]
-        + list(extra)
-    )
-    return outdir
 
 
 # ----- space expansion
@@ -174,7 +158,7 @@ def test_backend_passes_hls_options(tmp_path, monkeypatch):
 
 
 def test_failed_point_has_empty_synthesis_columns(tmp_path, monkeypatch):
-    _stub_run(monkeypatch, {"point_0": (False, _report(100, 5.0))})
+    _stub_run(monkeypatch, {"point_0": (False, _report())})
     space = _space(tmp_path, {"data_width": [64]})
     (row,) = hls_dse.sweep_backend(
         HEX, space, str(tmp_path / "dse"), {(64, None): 1}, JSON, packets=20
@@ -185,222 +169,30 @@ def test_failed_point_has_empty_synthesis_columns(tmp_path, monkeypatch):
 
 
 def test_passing_point_row(tmp_path, monkeypatch):
-    _stub_run(monkeypatch, {"point_0": (True, _report(900, 5.0, interval=2))})
+    _stub_run(monkeypatch, {"point_0": (True, _report(target_clock=5.0, interval=2))})
     space = _space(tmp_path, {"data_width": [64]})
     (row,) = hls_dse.sweep_backend(
         HEX, space, str(tmp_path / "dse"), {(64, None): 1}, JSON, packets=20
     )
     assert row["csim_passed"] is True
-    assert row["LUT"] == 900
-    assert row["FF"] == 400
+    assert row["flit_bits"] == 64
     assert row["interval"] == 2
-    # 64 bits * 200 MHz / II 2
-    assert row["throughput_mbps"] == 6400.0
+    assert row["target_clock"] == 5.0
+    assert "LUT" not in row and "estimated_clock" not in row
 
 
-# ----- CLI: results.csv and pareto.csv
+# ----- Pareto front
 
 
-def test_cli_writes_csvs_when_nothing_passes(tmp_path, monkeypatch):
-    _stub_run(monkeypatch, {})
-    space = _space(tmp_path, {"data_width": [64], "char_per_col": [2, 4]})
-    outdir = _main(tmp_path, space)
-    rows = _read_csv(outdir / "results.csv")
-    assert len(rows) == 2
-    assert list(rows[0])[:3] == ["point", "data_width", "char_per_col"]
-    assert all(row["csim_passed"] == "False" and row["LUT"] == "" for row in rows)
-    assert _read_csv(outdir / "pareto.csv") == []
-
-
-def test_cli_pareto_front(tmp_path, monkeypatch):
-    # throughput = 64 * 1000 / estimated_clock (II 1)
-    _stub_run(
-        monkeypatch,
-        {
-            "point_0": (True, _report(100, 10.0)),  # 100 LUT, 6400: front
-            "point_1": (True, _report(200, 5.0)),  # 200 LUT, 12800: front
-            "point_2": (True, _report(300, 8.0)),  # dominated by point_1
-            "point_3": (True, _report(100, 20.0)),  # dominated by point_0
-            "point_4": (True, _report(None, 1.0)),  # no LUT figure: left out
-            "point_5": (False, None),  # failed csim
-        },
-    )
-    space = _space(tmp_path, {"data_width": [64], "ii": [1, 2, 3, 4, 5, 6]})
-    outdir = _main(tmp_path, space)
-    assert len(_read_csv(outdir / "results.csv")) == 6
-    front = _read_csv(outdir / "pareto.csv")
-    assert sorted(row["point"] for row in front) == ["point_0", "point_1"]
-
-
-def test_cli_prune_limits_points(tmp_path, monkeypatch):
-    _stub_run(monkeypatch, {})
-    space = _space(tmp_path, {"data_width": [64, 256], "char_per_col": [2, 4]})
-    outdir = _main(tmp_path, space, "--prune", "1")
-    rows = _read_csv(outdir / "results.csv")
-    # one char_per_col kept per data_width
-    assert sorted(row["data_width"] for row in rows) == ["256", "64"]
-    assert sorted(os.listdir(outdir)) == [
-        "pareto.csv",
-        "point_0",
-        "point_1",
-        "results.csv",
-    ]
-
-
-def test_throughput_uses_target_when_estimate_beats_it(tmp_path, monkeypatch):
-    # synthesized for 5 ns; csynth's 2 ns estimate isn't credited
-    _stub_run(monkeypatch, {"point_0": (True, _report(900, 2.0, target_clock=5.0))})
-    space = _space(tmp_path, {"data_width": [64]})
-    (row,) = hls_dse.sweep_backend(
-        HEX, space, str(tmp_path / "dse"), {(64, None): 1}, JSON, packets=20
-    )
-    assert row["throughput_mbps"] == 12800.0
-
-
-# ----- implementation stage
-
-
-def _row(point, clock, ii, lut, throughput, data_width=64):
-    return {
-        "point": point,
-        "data_width": data_width,
-        "clock": clock,
-        "ii": ii,
-        "LUT": lut,
-        "throughput_mbps": throughput,
-        "target_clock": clock,
-        "estimated_clock": clock,
-    }
-
-
-def test_best_clock_per_design():
+def test_pareto_front():
     rows = [
-        _row("point_0", 5.0, 1, 100, 12800.0),
-        _row("point_1", 2.5, 1, 150, 25600.0),  # same design, faster clock: kept
-        _row("point_2", 4.0, 1, 120, 16000.0),
-        _row("point_3", 2.5, 2, 90, 12800.0),  # different ii: its own design
+        {"point": "a", "lut": 100, "mbps": 6400.0},  # front
+        {"point": "b", "lut": 200, "mbps": 12800.0},  # front
+        {"point": "c", "lut": 300, "mbps": 8000.0},  # dominated by b
+        {"point": "d", "lut": 100, "mbps": 3200.0},  # dominated by a (same LUTs)
+        {"point": "e", "lut": 250, "mbps": 12800.0},  # dominated by b (same throughput)
+        {"point": "f", "lut": None, "mbps": 99999.0},  # no LUT figure: left out
     ]
-    chosen = hls_dse.best_clock_per_design(rows, ["data_width", "clock", "ii"])
-    assert sorted(row["point"] for row in chosen) == ["point_1", "point_3"]
-
-
-EXPORT_REPORT = """\
-#=== Post-Implementation Resource usage ===
-SLICE:          120
-LUT:            512
-FF:             640
-DSP:              0
-BRAM:             0
-URAM:             0
-SRL:              4
-
-#=== Final timing ===
-CP required:                     2.500
-CP achieved post-synthesis:      1.700
-CP achieved post-implementation: 2.010
-Timing met
-"""
-
-
-def _write_export_report(point_dir, text=EXPORT_REPORT):
-    report_dir = point_dir / "hls_proj" / "sol" / "impl" / "report" / "verilog"
-    report_dir.mkdir(parents=True)
-    (report_dir / "parser_top_export.rpt").write_text(text)
-
-
-def test_parse_export_report(tmp_path):
-    assert hls_dse.parse_export_report(str(tmp_path)) is None
-    _write_export_report(tmp_path)
-    assert hls_dse.parse_export_report(str(tmp_path)) == {
-        "period": 2.01,
-        "resources": {"LUT": 512, "FF": 640, "DSP": 0},
-    }
-
-
-def test_parse_export_report_without_implementation_timing(tmp_path):
-    _write_export_report(tmp_path, EXPORT_REPORT.replace("post-implementation", "x"))
-    assert hls_dse.parse_export_report(str(tmp_path)) is None
-
-
-def _stub_impl(monkeypatch, hls_periods, rtl_period=2.5):
-    """hls_periods: point name -> post-route period (None = failed); RTL always runs."""
-    hls_calls, rtl_calls = [], []
-
-    def fake_hls_impl(point_dir):
-        hls_calls.append(os.path.basename(point_dir))
-        period = hls_periods.get(os.path.basename(point_dir))
-        if period is None:
-            return None
-        return {"period": period, "resources": {"LUT": 500, "FF": 600, "DSP": 0}}
-
-    def fake_vivado_run(outdir, step="synth"):
-        rtl_calls.append((os.path.basename(outdir), step))
-        stats = {
-            "estimated_clock": rtl_period,
-            "resources": {"LUT": 300, "FF": 700, "DSP": 0},
-        }
-        return True, 1.0, "fake vivado log\n", stats
-
-    monkeypatch.setattr(hls_dse, "_hls_impl", fake_hls_impl)
-    monkeypatch.setattr(hls_dse.vivado_run, "run", fake_vivado_run)
-    return hls_calls, rtl_calls
-
-
-def test_cli_impl(tmp_path, monkeypatch):
-    # point_1 is point_0's design at a faster clock; point_2 and point_3 differ only in ii,
-    # so they share one RTL run
-    _stub_run(
-        monkeypatch,
-        {
-            "point_0": (True, _report(100, 5.0)),
-            "point_1": (True, _report(150, 2.5)),
-            "point_2": (True, _report(90, 5.0, interval=2)),
-            "point_3": (True, _report(95, 2.5, interval=2)),
-        },
-    )
-    hls_calls, rtl_calls = _stub_impl(monkeypatch, {"point_1": 2.0, "point_3": None})
-    space = _space(tmp_path, {"data_width": [64], "clock": [5.0, 2.5], "ii": [1, 2]})
-    outdir = _main(tmp_path, space, "--impl")
-
-    assert sorted(hls_calls) == ["point_1", "point_3"]
-    assert rtl_calls == [("rtl_0", "impl")]
-    assert (outdir / "rtl_0" / "vivado.xdc").read_text().count("-period 2.5 ") == 1
-
-    rows = {row["point"]: row for row in _read_csv(outdir / "impl.csv")}
-    assert sorted(rows) == ["point_1", "point_3"]
-    # csynth's 25600 Mbps at 2.5 ns, rescaled to the 2.0 ns post-route period
-    assert rows["point_1"]["hls_throughput_mbps"] == "32000.0"
-    assert rows["point_1"]["hls_fmax_mhz"] == "500.0"
-    assert rows["point_1"]["hls_LUT"] == "500"
-    assert rows["point_3"]["hls_period"] == ""
-    for row in rows.values():
-        assert row["rtl_point"] == "rtl_0"
-        assert row["rtl_LUT"] == "300"
-        assert row["rtl_throughput_mbps"] == "25600.0"
-
-
-def test_cli_impl_only_reuses_results(tmp_path, monkeypatch):
-    _stub_run(monkeypatch, {"point_0": (True, _report(100, 2.5))})
-    space = _space(tmp_path, {"data_width": [64]})
-    outdir = _main(tmp_path, space)
-
-    sweep_calls = _stub_run(monkeypatch, {})
-    hls_calls, _rtl_calls = _stub_impl(monkeypatch, {"point_0": 2.0})
-    _main(tmp_path, space, "--impl-only")
-    assert sweep_calls == []
-    assert hls_calls == ["point_0"]
-    (row,) = _read_csv(outdir / "impl.csv")
-    assert row["hls_throughput_mbps"] == "32000.0"
-    assert len(_read_csv(outdir / "results.csv")) == 1
-
-
-def test_cli_impl_only_uses_results_columns(tmp_path, monkeypatch):
-    # the space lost an axis after the sweep; results.csv still has it
-    _stub_run(monkeypatch, {"point_0": (True, _report(100, 2.5))})
-    outdir = _main(tmp_path, _space(tmp_path, {"data_width": [64], "balance": ["on"]}))
-
-    _stub_impl(monkeypatch, {"point_0": 2.0})
-    _main(tmp_path, _space(tmp_path, {"data_width": [64]}), "--impl-only")
-    (row,) = _read_csv(outdir / "impl.csv")
-    assert row["balance"] == "on"
-    assert _read_csv(outdir / "pareto.csv")[0]["balance"] == "on"
+    front = hls_dse.pareto_front(rows, "lut", "mbps")
+    assert [row["point"] for row in front] == ["a", "b"]
+    assert hls_dse.pareto_front([], "lut", "mbps") == []
