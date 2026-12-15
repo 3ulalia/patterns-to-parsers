@@ -111,7 +111,7 @@ Form B adds an extraction stage that keeps the flits of the window needed by `d.
 | Extraction (form B) | `set_directive_dataflow` | on/off |
 | Front-end knobs | `ptp.run` arguments | `char_per_col`, `data_width`, `or_encode` |
 
-**Driver:** `python3 -m ptp.hls_dse <pir> <json> --space space.json -o dse_out [--part P] [--jobs N] [--prune K]`.
+**Driver:** `python3 -m ptp.dse <pir> <json> --space space.json -o dse_out [--part P] [--jobs N] [--prune K]`.
 1. Expand the cartesian product, filtering out invalid combinations (e.g. `rom` with large `PID_BITS`, `K2` with `rom`).
 2. Prune with `ptp_est` LUT estimates plus a structural score, keeping the top K per front-end setting.
 3. Run `vitis_hls` with csim + csynth for each surviving point, in parallel jobs. Optionally run a Vivado out-of-context implementation (`export_design -flow impl`) for real LUT/FF/Fmax numbers.
@@ -165,6 +165,14 @@ Form B adds an extraction stage that keeps the flits of the window needed by `d.
 - K2 (with the `ROW_*_F[t]` tables in the exporter and in `hls_ref`), `L=rom`, `P=chain`, packet overlap.
 - `ptp/hls_dse.py` with `ptp_est` pruning, a results CSV and a Pareto summary.
 - A first sweep on `full_parser` (dw 64/256/512) and `snort_10_rule.txt`, compared to the RTL.
+
+**Phase 5b: Fmax estimation pipeline** (first sweep: csynth LUTs were 25–90× post-route, csynth clocks ~2× pessimistic, so neither can select a frontier)
+1. Separate the Vivado constraint from the HLS clock (`config_export -vivado_clock`, name to check). The HLS clock stays a design axis; the constraint is a measurement setting.
+2. Add a post-synthesis stage (`export_design -flow syn`) on every csim-passing design. Check its LUT/timing ranking against the six routed `full_parser` points before relying on it.
+3. Frontier from post-synthesis LUT × throughput, with one HLS clock per design.
+4. Fmax on the frontier: implement at a first target, then again at about 5–10% below the achieved period; report the better result. Same two passes for the RTL counterpart.
+5. Clean up the `dse` / `hls_dse` / `hls_impl` interface for iteration (stages callable on their own; each results file records the commit and Vitis version).
+6. Then kernel optimizations: AXI-Stream `register_mode`, the `uncertainty` option and latency caps, `style=flp`. Cosim the frontier after each, and compare against RTL with the AXI-Stream wrapper counted separately. Benchmarks: `full_parser`, plus `formb_cross` and `examples/02`.
 
 **Phase 6: scale and co-simulation**
 - `emit_hls_flat.py` fallback and a size threshold.
