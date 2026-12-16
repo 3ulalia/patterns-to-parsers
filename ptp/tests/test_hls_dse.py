@@ -188,13 +188,15 @@ def test_pareto_front():
     rows = [
         {"point": "a", "lut": 100, "mbps": 6400.0},  # front
         {"point": "b", "lut": 200, "mbps": 12800.0},  # front
-        {"point": "c", "lut": 300, "mbps": 7000.0},  # b is over 1.6x faster
-        {"point": "d", "lut": 100, "mbps": 3200.0},  # a is 2x faster (same LUTs)
-        {"point": "e", "lut": 250, "mbps": 12800.0},  # within epsilon of b: kept
+        {"point": "c", "lut": 300, "mbps": 7000.0},  # b: over 10% fewer LUTs
+        {"point": "d", "lut": 100, "mbps": 3200.0},  # a: over 1.6x throughput
+        {"point": "e", "lut": 210, "mbps": 12800.0},  # within both margins of b
         {"point": "f", "lut": None, "mbps": 99999.0},  # no LUT figure: left out
     ]
-    front = hls_dse.pareto_front(rows, "lut", "mbps")
-    assert {row["point"] for row in front} == {"a", "b", "e"}
-    exact = hls_dse.pareto_front(rows, "lut", "mbps", thrpt_epsilon=0)
-    assert {row["point"] for row in exact} == {"a", "b"}
+    for ordered in (rows, rows[::-1]):
+        front = hls_dse.pareto_front(ordered, "lut", "mbps", lut_delta=0.1)
+        assert {row["point"] for row in front} == {"a", "b", "e"}
+    # no LUT margin: plain dominance
+    front = hls_dse.pareto_front(rows, "lut", "mbps", lut_delta=0)
+    assert {row["point"] for row in front} == {"a", "b"}
     assert hls_dse.pareto_front([], "lut", "mbps") == []

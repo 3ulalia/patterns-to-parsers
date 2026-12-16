@@ -12,7 +12,8 @@ it ran, the commit, the Vitis and Vivado installs, and the settings.
 
 python3 -m ptp.dse <pir> [json] --space space.json -o dse_out [--from STAGE] [--to STAGE]
                    [--points p1,p2,...] [--prune K] [--jobs N] [--vivado-jobs N]
-                   [--packets N] [--part P] [--epsilon E] [--fmax-cap MHZ]
+                   [--packets N] [--part P] [--epsilon E] [--delta D]
+                   [--fmax-cap MHZ]
 """
 
 import argparse
@@ -169,7 +170,11 @@ def syn(arguments, rows):
 
 def frontier(arguments, rows):
     front = hls_dse.pareto_front(
-        rows, "hls_syn_LUT", "hls_syn_throughput_mbps", arguments.epsilon
+        rows,
+        "hls_syn_LUT",
+        "hls_syn_throughput_mbps",
+        lut_delta=arguments.delta,
+        thrpt_epsilon=arguments.epsilon,
     )
     print(f"{len(front)} Pareto point(s) of {len(rows)}")
     return front
@@ -250,7 +255,14 @@ def main(argv=None):
         "--epsilon",
         type=float,
         default=0.6,
-        help="frontier tolerance: a point is dominated only by one over (1+E)x its throughput",
+        help="frontier: to dominate a point, another must be at least as good in both and "
+        "at least (1+E)x its throughput ...",
+    )
+    parser.add_argument(
+        "--delta",
+        type=float,
+        default=0.1,
+        help="... or at most 1/(1+D) of its LUTs",
     )
     parser.add_argument(
         "--fmax-cap",

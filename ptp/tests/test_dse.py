@@ -180,6 +180,7 @@ def test_run_json_records_each_stage(tmp_path, monkeypatch):
     assert list(run["stages"]) == ["sweep", "syn", "frontier"]
     frontier = run["stages"]["frontier"]
     assert frontier["arguments"]["epsilon"] == 0.2
+    assert frontier["arguments"]["delta"] == 0.1
     assert frontier["arguments"]["fmax_cap"] == 775
     assert frontier["settings"] == {"passes": 2, "tighten": 0.92}
     assert len(frontier["commit"]) == 40
