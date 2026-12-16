@@ -18,7 +18,12 @@
 #include <xrt/xrt_bo.h>
 #include <xrt/xrt_device.h>
 #include <xrt/xrt_kernel.h>
+// older XRT releases ship xrt_xclbin.h under experimental/
+#if __has_include(<xrt/xrt_xclbin.h>)
 #include <xrt/xrt_xclbin.h>
+#else
+#include <experimental/xrt_xclbin.h>
+#endif
 
 static bool read_lines(const std::string &path,
                        std::vector<std::string> &lines) {
