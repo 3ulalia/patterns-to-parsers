@@ -3,6 +3,7 @@
 #   make -j3 all [TARGET=hw|hw_emu] [FREQ_MHZ=125] [PACKETS=2000]   (-j3 compiles the 3 kernels at once)
 #   make all PIR=../../ptp/tests/data/formb/formb_cross.hex JSON=../../ptp/tests/data/formb/formb_cross.json
 #       (outputs go to build/<DESIGN>/, DESIGN defaults to the JSON's basename)
+#   make all DATA_WIDTH=512 CHAR_PER_COL=4 FREQ_MHZ=300   (a DSE point; FREQ_MHZ is also the HLS clock)
 #   make all STRATEGIES="Performance_Explore Performance_ExtraTimingOpt"   (2 implementation strategies in parallel)
 #   make run [TARGET=...]      (hw_emu runs the emulator on the build machine)
 #   make clean | cleanall
@@ -11,6 +12,9 @@ DEVICE   ?= xilinx_u280_gen3x16_xdma_1_202211_1
 TARGET   ?= hw
 FREQ_MHZ ?= 125
 PACKETS  ?= 2000
+# empty: ptp.run's defaults
+DATA_WIDTH   ?=
+CHAR_PER_COL ?=
 
 # Tuned for the build server: 8 vCPUs (EPYC 7C13), 64 GB RAM.
 #   SYNTH_JOBS: out-of-context synthesis runs at once (kernels + platform IP, a few GB each).
@@ -37,7 +41,7 @@ REPO     := $(abspath ../..)
 PIR      ?= $(REPO)/examples/02_pir_to_rtl/headers.pir
 JSON     ?= $(REPO)/examples/02_pir_to_rtl/headers.json
 # per-design build tree, so switching PIR/JSON never reuses another design's sources or xclbin
-DESIGN   ?= $(basename $(notdir $(JSON)))
+DESIGN   ?= $(basename $(notdir $(JSON)))$(if $(DATA_WIDTH),-dw$(DATA_WIDTH))$(if $(CHAR_PER_COL),-cpc$(CHAR_PER_COL))
 PIR_PATH := $(abspath $(PIR))
 JSON_PATH:= $(abspath $(JSON))
 GEN      := build/$(DESIGN)/gen
@@ -66,7 +70,8 @@ exe: $(HOST_EXE)
 # step 1: kernel sources (ptp_design.h, kernel.h, parser_top.cpp) and test vectors
 $(GEN)/parser_top.cpp: $(PIR_PATH) $(JSON_PATH) $(wildcard $(REPO)/ptp/*.py $(REPO)/ptp/hls/*)
 	PYTHONPATH=$(REPO) python3 -m ptp.run $(PIR_PATH) $(JSON_PATH) \
-	    -o $(GEN) --backend hls --packets $(PACKETS) --clock $(CLOCK_NS)
+	    -o $(GEN) --backend hls --packets $(PACKETS) --clock $(CLOCK_NS) \
+	    $(if $(DATA_WIDTH),--data-width $(DATA_WIDTH)) $(if $(CHAR_PER_COL),--char-per-col $(CHAR_PER_COL))
 
 # step 2: one .xo per kernel; separate temp/log/report dirs so make -j3 runs don't collide
 dirs = --temp_dir $(BUILD)/_x/$(1) --log_dir $(BUILD)/logs/$(1) --report_dir $(BUILD)/reports/$(1)
